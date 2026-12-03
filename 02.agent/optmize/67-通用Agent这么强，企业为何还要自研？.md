@@ -53,11 +53,57 @@ Agent 可以读发票、提示缺少项目编码、解释制度条款。但“�
 
 ## 三、选型 Checklist
 
+### 立即可做（5 分钟内）
+
 - [ ] 通用平台满足身份、权限、审计和数据要求。
 - [ ] 关键业务规则由确定性服务再次校验。
+
+### 本周实践
+
 - [ ] 写操作状态、幂等和人工审批可控。
 - [ ] 自研范围由实际缺口决定，而非宣传口号。
+- [ ] 对照 [246-Agent和Workflow到底有啥区别](./246-Agent和Workflow到底有啥区别.md) 标出自研层里哪些是 Workflow、哪些是 Agent。
+
+### 进阶挑战
+
+- [ ] 对照 [134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md) 评估「模型中立」对四大核心的影响。
+- [ ] 用真实流程做采购 vs 自研的总成本对比（含审计、人力、延迟）。
 
 ## 四、总结（一句话带走）
 
 > **通用能力解决理解问题，企业系统负责可信执行。**
+
+## 🔍 深度追问
+
+**Q1：企业自研到底自研什么？**
+回答要点：重点通常不是训练模型，而是业务接口、状态机、权限、审计和评估。生活比喻：买的是发动机（通用模型），自己造的是车身和刹车（业务流程与控制）。原文已点明这一点。
+
+**Q2：什么时候集成通用平台就够？**
+回答要点：当它满足数据驻留、身份透传、审计留痕、工具权限、人工审批与故障恢复时，集成比自研更省维护。逐项打勾再决定，不要凭「通用产品不可靠」的口号。
+
+**Q3：为什么报销不能让模型说了算？**
+回答要点：超预算、重复报销、二级审批都依赖当前数据库状态，模型看工具描述猜不出来。OWASP 2026 ASI01 Goal Hijack、ASI03 Identity & Privilege Abuse 说明：模型输出不能当授权凭据。Agent 只准备草稿，业务服务做最终校验与提交。
+
+**Q4：模型中立为什么重要？**
+回答要点：把业务控制层与模型解耦，可以在能力 / 价格 / 合规变化时替换模型，避免被单一供应商锁死。 Anthropic 的 Building effective agents 也建议先用 LLM API 直接实现、理解底层，框架只是辅助。
+
+## ⚠️ 常见误区
+
+1. **自研 = 从零训模型**：成本极高且通常没必要，自研重点是业务边界与执行系统。
+2. **接了 MCP 就万事大吉**：工具描述不等于业务授权，预算校验仍要在服务端做。原文自检题正是这个陷阱。
+3. **口号驱动选型**：「通用一定不靠谱」和「自研一定安全」都不可信，用总成本与真实评测说话。
+
+## ⏰ 时效更新（2026-11）
+
+- Anthropic 2024-12《Building effective agents》顶部新增注释：文中工具生态已变化，当前做法见 Managed Agents 文档——引用框架清单时要带这句。
+- Anthropic 2026-04《Trustworthy agents in practice》提供人在回路、权限配置（Plan Mode）与四层治理（模型 / harness / 工具 / 环境）的官方实践。
+- OWASP 2026 Agentic Top 10 列出 ASI01–ASI10，为企业自研的「权限 / 审计 / 工具边界」提供规范清单。
+
+## 📚 来源与边界
+
+- [Building effective agents（Anthropic, 2024-12-19）](https://www.anthropic.com/engineering/building-effective-agents) —— B 官方厂商博客：先用 LLM API、理解框架底层、简单优先。
+- [Trustworthy agents in practice（Anthropic, 2026-04-09）](https://www.anthropic.com/news/trustworthy-agents) —— B 官方厂商博客：人在回路、权限与四层治理。
+- [OWASP Top 10 for Agentic Applications 2026 · ASI01/ASI03](https://genai.owasp.org/top-10-for-agentic-applications-2026/) —— A 规范：目标劫持与身份权限滥用，支撑「服务端二次校验」。
+- [Effective context engineering for AI agents（Anthropic, 2025-09-29）](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) —— B 官方厂商博客：工具契约与最小可行工具集建议。
+- [246-Agent和Workflow到底有啥区别](./246-Agent和Workflow到底有啥区别.md)、[134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md) —— D 本库互链。
+- 自研范围判定清单与「模型中立」收益为 **C 工程共识 / D 本库归纳**；原文准确率示例非实测数据，已在原文标注。

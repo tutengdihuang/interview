@@ -4,6 +4,8 @@
 
 > 对应[原始材料](../origanl/94-LangChain与Graph面试解析.md)。具体产品能力以 [LangGraph 官方概览](https://docs.langchain.com/oss/python/langgraph/overview) 为准。
 
+> **本篇视角**：面试中怎么讲清状态流转与深挖追问。选型判断在 [68](./68-智能体框架怎么选？.md)，中断机制设计在 [70](./70-LangGraph中断机制怎么设计.md)。
+
 ---
 
 ## 🎯 一句话定位
@@ -55,6 +57,21 @@ LangChain 提供模型、工具、检索和 Agent 组件的抽象与集成。Lan
 
 **自检：**SQL 一直报语法错，图中回到生成 SQL 节点多少次后应停止？
 
+### 面试官的追问链与回答骨架
+
+生活比喻：讲状态流转像讲快递轨迹——光说“包裹在路上”不够，要说清每个中转站扫了什么码、异常件去哪、丢件怎么补。对应四个高频追问，答法要落到具体字段与机制：
+
+1. **状态存在哪、会不会丢？** 答：`MessagesState`/自定义 TypedDict 定义字段，checkpointer 在 super-step 边界写检查点；生产用持久后端（如 Postgres/Mongo），测试用 InMemorySaver。
+2. **节点重跑会不会重复写？** 答：LangGraph 文档指出恢复后节点从函数开头重跑、中断前副作用会再执行，因此外部写入要用幂等键/upsert。
+3. **循环怎么保证收敛？** 答：设步数、时间、成本预算，配合“无新证据就停”的条件边；官方 interrupts 文档明确不要用非确定性的 while True 循环套 interrupt。
+4. **中断恢复后状态一致吗？** 答：用 thread_id 续跑，恢复前可读 state 快照核验；关键写操作仍要最终对账。
+
+回答时把“框架提供什么”和“应用负责什么”分开说：框架管编排、检查点、流式；SQL 权限、重试上限、数字校验是应用设计。
+
+### ⏰ 时效更新（2026-11）
+
+官方 LangGraph 概览当前把自身定位为“低层编排框架与运行时”，并明确不规定提示或 Agent 架构；LangChain 1.0 构建其上。面试里说“一个链一个图”已过时，应说“框架层 vs 运行时层”。官方 interrupts 文档还新增了 interrupt 规则（不要 try/except 包裹、不要重排 interrupt、副作用要幂等），可作为深挖加分点。
+
 ---
 
 ## 四、落地 Checklist
@@ -67,3 +84,41 @@ LangChain 提供模型、工具、检索和 Agent 组件的抽象与集成。Lan
 ## 五、总结（一句话带走）
 
 > **图框架管理流程，业务正确性仍靠状态与校验设计。**
+
+## 🔍 深度追问
+
+1. **“LangChain 是链、LangGraph 是图”为什么不严谨？** 要点：官方定位是框架层与运行时层的差异；LangChain 1.0 构建在 LangGraph 上，也有 Agent loop。
+2. **状态字段应该怎么设计？** 要点：按业务进度定义（query/rows/attempts/evidence），节点单一职责只更新自己负责的字段。
+3. **SQL 一直语法错，几次后停？** 要点：按错误类型有限重试并设上限（步数/时间/成本），无进展即停转人工，避免无限循环。
+4. **恢复后外部写操作如何保证不重复？** 要点：检查点只保存图状态，副作用要幂等键/upsert 或对账。
+5. **面试里怎么体现“懂框架而非背 API”？** 要点：讲清框架管编排/检查点/流式，应用管权限/预算/校验的边界。
+
+## ⚠️ 常见误区
+
+- **背名称差异**：像背快递公司名却不了解物流流程；追问状态与恢复就露馅。
+- **把检查点当业务一致性保证**：检查点只保图状态，外部系统幂等另算。
+- **不设循环预算**：while True 套 interrupt 是官方明确禁止的反模式。
+
+## ✅ Checklist
+
+**立即可做（5 分钟内）**
+- [ ] 为一个任务写出状态字段清单与各自负责节点。
+- [ ] 画一张含“失败分支 + 重试上限”的状态草图。
+- [ ] 说清你用的 checkpointer 是内存还是持久后端。
+
+**本周实践**
+- [ ] 实现按错误类型的有限重试，记录失败原因。
+- [ ] 验证 thread_id 续跑后 state 快照是否正确。
+- [ ] 给写操作加幂等键，验证恢复后不重复写。
+
+**进阶挑战**
+- [ ] 对照官方 interrupts 规则检查现有 interrupt 用法是否合规。
+- [ ] 用条件边替换一次 while True 式循环，对比可恢复性。
+
+## 📚 来源与边界
+
+- [LangGraph overview](https://docs.langchain.com/oss/python/langgraph/overview) —— B：低层编排框架/运行时定位，支撑时效更新说法。
+- [LangGraph Checkpointers](https://docs.langchain.com/oss/python/langgraph/checkpointers) —— B：检查点在 super-step 边界持久化，支撑状态存储回答。
+- [LangGraph Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) —— B：interrupt 规则与不要 while True 循环，支撑收敛与深挖点。
+- [LangGraph Graph API：Re-execution and idempotency](https://docs.langchain.com/oss/python/langgraph/graph-api) —— B：节点重跑与幂等，支撑重复写回答。
+- 本库归纳：追问链四问与销售分析例子是教学整理，非官方要求。

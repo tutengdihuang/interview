@@ -65,3 +65,97 @@ CRDT 适用于某些可合并的数据类型和协作编辑，但它不自动解
 ## 四、总结（一句话带走）
 
 > **版本解决“旧写入”，业务规则解决“该不该合并”。**
+
+---
+
+## 🔍 深度追问
+
+> 本篇视角是**机制设计**：如何用角色分工、黑板/共享状态、仲裁者、锁与所有权这四类机制，让多个 Agent 在同一份状态上不打架。为什么「投票」这种聚合方式在统计上不成立，见 [36｜多 Agent 辩论，为什么多数投票也会选错？](./36-多%20Agent%20辩论，为什么多数投票也会选错？.md)；写冲突的工程视角见 [57｜多 Agent 并行协作，如何避免结果打架？](./57-多%20Agent%20并行协作，如何避免结果打架？.md)，一致性协议的视角见 [96｜如何保证多 Agent 协作一致性](./96-如何保证多Agent协作一致性.md)。
+
+**Q1：机制设计的四个抓手，各自解决什么问题？**
+
+回答要点：把冲突拆成四类再对症下药。**角色分工**解决「谁该做什么」——把「调查」和「写入」分成只读角色与唯一写入者，冲突在派单那一刻就消失了；**黑板/共享状态**解决「信息怎么流动」——所有 Agent 往同一块板子写结构化结果，避免互相复制上下文；**仲裁者**解决「分歧谁说了算」——冲突时升级到一个有裁决权的角色，而不是让写入者自己拍板；**锁与所有权**解决「同一时刻谁在改」——把并发写串行化，把写权限限定在单一所有者。这四样是**互补**的，不是四选一：典型生产形态是「角色分工定边界 → 共享状态传信息 → 所有权+版本防覆盖 → 仲裁者收尾未决分歧」。
+
+Anthropic 在 2026-04-10 的《Multi-agent coordination patterns》里把这套做法整理成了**五种官方模式**，可以直接当面试里的答案骨架：**Generator-verifier**（生成者产出、验证者按显式标准验收并给回反馈）、**Orchestrator-subagent**（编排者拆解并派发）、**Agent teams**（并列的自主队友，适合并行、长时运行、子任务）、**Message bus**（事件驱动的发布/订阅，适合 Agent 生态扩张）、**Shared state**（共享持久存储，Agent 直接读写，去掉中间人）。原文还特别提醒：**agent teams 的关键前提是独立性**——队友之间无法轻易共享中间发现，一旦一个队友的工作影响另一个，双方互不知情，输出就可能冲突；共享同一代码库、数据库或文件系统时，**两个队友可能改到同一个文件或做出不兼容的改动**，因此该模式要求细致的任务切分与冲突解决机制。这与本篇的「角色分工 + 所有权」是一回事。
+
+**Q2：共享状态用「黑板」还是用「消息队列」？**
+
+回答要点：取决于读多写少还是写多写少。黑板（共享状态 + 订阅）适合**多个角色围绕同一份目标增量补充**：Google ADK 里的 `session.state` 就是这个模型——`ParallelAgent` 并发执行各 `sub_agent`，每个子 Agent 用 `output_key` 把结果写进同一份状态，后续 Agent 直接读 `state['weather']`、`state['news']`。但要注意 ADK 明确写了 **Events from sub-agents may be interleaved**（子 Agent 的事件可能交错），所以黑板本身不保证写入顺序，**必须靠 `output_key` 做键级隔离**，不能靠时序碰运气。消息队列更适合「任务分发 + 各自独立执行 + 结果回传」这一类流式处理。面试可用的判据是：**需要互相看的写共享状态；只需要通知的写队列。**
+
+**Q3：为什么「乐观并发控制」比「加锁」更适合 Agent 场景？**
+
+回答要点：Agent 的写操作通常粒度大、持有时间长，且冲突率低（多数子任务根本不相交）。加锁会让持锁期间的所有其他写操作排队，甚至出现死锁；而乐观并发控制是「先做，提交时校验基准版本，版本变了就重读重做」——这正好对应「两个 Agent 都在报告 v5 上插入数据」的场景：提交时发现版本已变，就重新定位再插。这与 etcd 文档里描述的一致性取舍是同一套逻辑：**线性一致读要走共识流程、代价更高**（etcd 文档原话是 linearizability comes with a cost），非冲突路径上接受偶尔重试更划算。当然，**同一业务对象的高频写**（比如库存扣减）仍应走串行化或数据库事务。
+
+从官方模式看，Anthropic 把「重复工作与并发写」明确归为**已有工程解**的三类：**锁（locking）、版本（versioning）、切分（partitioning）**——这三种正好对应本篇的「锁与所有权」和「任务分片」，也说明这三种不是某个框架的私有技巧，而是被反复验证的通用做法。选择的判据是冲突概率与持有时长：**冲突少、持有长 → 乐观版本；冲突多、持有短 → 串行化**。
+
+**Q4：CRDT 能解决冲突吗？**
+
+回答要点：**不能解决语义冲突**。CRDT 保证的是「在没有中心裁决的情况下，各副本最终收敛到同一个状态」，前提是数据类型本身设计成可交换、可合并。Yorkie 的实现文档给出的机制很具体：用 **Lamport Synced Version Vector**（Lamport 时间戳 + 版本向量的混合）做因果判定，每个节点用 **TimeTicket**（Lamport 时间戳 + 创建者 ActorID + 分隔符）做全局唯一标识和全序排序。问题是：两个 Agent 分别把预算改成 100 万和 80 万，这**不是并发编辑同一字符**，CRDT 的合并算法无从介入——它甚至不知道这是一个「语义冲突」。这类情况只能靠业务状态机、领域规则或人工裁决。原文说「CRDT 不自动解决语义冲突」，方向完全正确。
+
+**Q5：仲裁者应该是什么角色？它会不会成为新的瓶颈和错误源？**
+
+回答要点：仲裁者有两个常见形态——**程序化仲裁**（按预设规则：谁版本新、谁证据等级高、谁有写权限）和**模型仲裁**（让一个 LLM 读双方证据做判断）。程序化仲裁可解释、可测试、可复现，是默认选择；模型仲裁只在语义分歧上用，且必须留下裁决理由供审计。Anthropic 的 Generator-verifier 模式就是后者的标准形态：**一个专职 Agent 只负责测试或验证主 Agent 的工作**，按显式标准判定通过或打回并附反馈，被拒时反馈回到生成者手里进入下一轮，直到验证通过或达到最大迭代次数。他们同时给了一个务实的观察：**更强能力的编排器模型（他们举了 Claude Opus 4.5）越来越能自己评估子 Agent 的工作，不再需要单独的验证步骤**——所以机制设计不是越复杂越好。
+
+仲裁者确实可能成为瓶颈——Anthropic 在多 Agent 研究系统里就明确记录了这个问题：**Currently, our lead agents execute subagents synchronously, waiting for each set of subagents to complete before proceeding**，这简化了协调，但在信息流上造成瓶颈，主 Agent 无法中途引导子 Agent，整个系统会卡在等某一个子 Agent 上。他们的解法是异步化，代价是「result coordination, state consistency, and error propagation」变难。工程上折中的做法是：**默认程序化仲裁，只把「证据冲突且都不可自动判定」的一小撮升级给模型仲裁 + 人工兜底**。
+
+## ⚠️ 常见误区
+
+**误区一：以为「多派几个 Agent 互相检查」就是防冲突机制。**
+
+互相检查解决的是**质量**，不是**冲突**。两个 Agent 同时写同一份状态时，多加几个检查者只会让写入更快地冲突。防冲突靠的是边界（谁有权写）、时序（写是否串行）、裁决（谁说了算）这三件事，而不是增加人手。
+
+**误区二：把「都读到同一个共享状态」当作已解决冲突。**
+
+共享状态解决的是**可见性**，不是**一致性**。读到同一份状态的两个 Agent 仍然可能基于不同版本做决策（这正是原文「A 基于报告 v5 插入数据，B 基于同一旧版删除第三段」的场景）。可见性是前提，一致性要靠版本校验或锁补上。
+
+**误区三：以为 CRDT / 自动合并能处理所有冲突。**
+
+CRDT 解决的是**可交换数据结构的并发合并**。它对「预算改成 100 还是 80」这种需要业务判断的场景无能为力；对「支付」「审批」「删除」这类带副作用的动作更不适用。原文的提醒（「数学上的合并并不能决定业务上哪个正确」）应当升级为硬规则：**涉及语义裁决和不可逆动作，一律不走自动合并**。
+
+**误区四：把「角色分工」等同于「多 Agent」。**
+
+如果拆分出来的角色之间没有需要隔离的上下文、没有并行收益、也没有专门化工具，那就只是把一个函数拆成几个函数，还额外付了协调成本。Anthropic 2026-01-23 的结论很直接：**teams invest months building elaborate multi-agent architectures only to discover that improved prompting on a single agent achieved equivalent results**。分工的前提是「子任务真的需要不同的上下文或工具」。
+
+## ✅ Checklist
+
+### 立即可做（5 分钟内）
+
+- [ ] 列出当前所有子 Agent 对共享对象的**写操作**，标出哪些可能落到同一个对象上。
+- [ ] 给每个子 Agent 标注权限类别：只读 / 可写 / 唯一写入者，并检查是否存在「人人都能写」的模糊地带。
+- [ ] 检查共享状态有没有版本号或等价的基准标识；没有就先补一个最小版本字段。
+- [ ] 抽查一次冲突现场：把两个 Agent 的结论和证据放一起看，确认分歧能被第三方判定，而不是只能靠嗓门大。
+
+### 本周实践
+
+- [ ] 引入角色边界规范：每个子 Agent 声明「允许读的资源 / 允许写的对象 / 工具白名单 / 输出 schema」。
+- [ ] 把共享状态改成黑板模型：各 Agent 只写自己的 `output_key` 槽位，消费方按键读取，避免互相覆盖。
+- [ ] 给写操作加乐观版本校验：提交时携带基准版本，版本不匹配就重新读取并重算，而不是强行覆盖。
+- [ ] 设一个仲裁规则表：按冲突类型分流——版本先后可判的自动判，证据等级可判的按证据判，只有确实不可判的才升级。
+- [ ] 对不可逆动作（支付、删除、发布）单独设一条硬规则：必须唯一写入者 + 幂等键 + 人工确认，不进入自动合并路径。
+
+### 进阶挑战
+
+- [ ] 实现一个「未决冲突队列」：把程序化仲裁判不了的分歧显式挂起，带齐双方证据、影响范围和可选替代方案，而不是让流程卡死。
+- [ ] 引入所有权租约：写入者按租约持有写权限，租约到期自动释放，防止 Agent 崩溃后资源被永久锁死。
+- [ ] 对语义冲突做可解释记录：每次裁决都写清「依据哪条规则/哪份证据」，形成可回溯的冲突审计链。
+- [ ] 做一次「角色必要性审计」：统计每个子 Agent 的调用量、产出被采纳率，识别可以折回主 Agent 的角色。
+
+## ⏰ 时效更新（2026-11）
+
+- **Anthropic 2026-01-23 的《Building multi-agent systems: When and how to use them》**把「多 Agent 何时真的更优」收敛成了**三类场景**：上下文污染拖累性能、任务可并行、工具选择需要专门化；并明确指出在这三类之外，**coordination costs typically exceed the benefits**。文中还提出「context-centric decomposition（以上下文为中心而非以问题为中心拆分）」和「verification subagent（验证子 Agent）」两个具体模式。对照本篇：原文强调的「任务分片」正对应「以上下文为中心拆分」，而「协调者比较证据后裁决」正对应「验证子 Agent」——**两篇的方向在 2026 年被官方文档确认了**。
+- **机制形态正在从「串行同步」往「并行 + 结构化回传」演进**。Anthropic 的多 Agent 研究系统给出的两条实践是：主 Agent **并行拉起 3–5 个子 Agent**（而不是串行），子 Agent 内部**并行调用 3+ 个工具**，这两项改动让复杂查询的研究耗时**最多下降 90%**；以及子 Agent 产出**写入文件系统 artifact 后只回传轻量引用**（避免 "game of telephone"）。这直接改变了「共享状态」的最优实现——不是让子 Agent 把大段结果读进对话再互相传，而是落盘 + 引用。
+- **Anthropic 同时点名了同步执行的代价**：主 Agent 等待子 Agent 完成时「无法引导子 Agent、子 Agent 之间无法协调、整个系统可能卡在等某一个子 Agent 上」。他们把异步化列为待做方向，并说明异步会引入「结果协调、状态一致性、错误传播」三类新问题——这三点恰好是本篇「黑板 / 仲裁者 / 所有权」要解决的问题域。
+- **2026-04-10 的《Multi-agent coordination patterns: Five approaches and when to use them》** 把协调机制正式归纳为五个官方模式（Generator-verifier / Orchestrator-subagent / Agent teams / Message bus / Shared state），并给出「从最简单的模式起步，观察它在哪里吃力，再演进」的演进路径。这为本篇的「角色分工 / 黑板 / 仲裁者 / 所有权」四抓手提供了官方口径的对应物。它还补了两条本篇必须强调的工程事实：**一、共享状态模式虽然去掉了协调者这个单点故障**（任一 Agent 停机，其余仍可读写），**但会引入「反应式循环」这一行为性故障**——A 写入发现、B 读取并写出后续、A 再响应，系统持续烧 token 而不收敛；**二、对「重复工作与并发写」这类问题有既定工程解（锁、版本、切分）**，但对反应式循环这种行为问题必须给**一等的终止条件**：时间预算、收敛阈值（N 轮无新发现即停）、或指定一个专职 Agent 判断何时答案已足够。原文的判断很直白：把终止当 afterthought 的系统，要么无限循环，要么在某个 Agent 上下文写满时突然停。
+- **OWASP Top 10 for Agentic Applications 2026 的 ASI07（Insecure Inter-Agent Communication）** 给机制设计补了一条安全维度：多 Agent 系统依赖 API、消息总线和共享内存持续通信，**去中心化架构、不同自治度与不均匀信任会让基于边界的安全模型失效**；攻击面覆盖传输、路由、发现与语义四层，具体威胁包括中间人注入隐藏指令、跨上下文污染、**信任链上的重放**、协议降级与描述符伪造，以及「语义脑裂」——同一条指令被不同 Agent 解析成不同意图，产生各自看似合理的冲突动作。对应的官方缓解措施里与本篇直接相关的有：消息签名与上下文哈希、**nonce + 会话标识 + 时间戳的防重放**、**类型化契约与 schema 校验（带版本与显式 audience）**、以及在网关上强制协议版本与能力指纹一致。
+
+## 📚 来源与边界
+
+- [Building multi-agent systems: When and how to use them（Anthropic, 2026-01-23）](https://claude.com/resources/articles/building-multi-agent-systems-when-and-how-to-use-them) —— **B 官方厂商文档**。支撑「多 Agent 稳定优于单 Agent 的三类场景」「团队花数月搭复杂多 Agent 架构后，发现改进单 Agent 提示词即达到同等效果」「以上下文为中心的拆分」「验证子 Agent 模式」。
+- [How we built our multi-agent research system（Anthropic Engineering）](https://www.anthropic.com/engineering/multi-agent-research-system) —— **B 官方厂商文档**。支撑「并行拉起 3–5 个子 Agent、子 Agent 内并行 3+ 工具，复杂查询耗时最多降 90%」「子 Agent 产出写文件系统 artifact 后回传轻量引用以减少信息损失」「同步执行造成瓶颈，异步化会引入结果协调、状态一致性与错误传播的新问题」「早期 Agent 曾为简单查询生成 50 个子 Agent」。
+- [Multi-agent systems — Google Agent Development Kit 官方文档](https://google.github.io/adk-docs/agents/multi-agents/) —— **B 官方 SDK 文档**。支撑「共享会话状态 `session.state` 作为黑板」「`ParallelAgent` 并发执行子 Agent 且 `output_key` 写各自状态槽位」「明确说明子 Agent 的事件可能交错，因此需要键级隔离而非依赖时序」这一设计含义。
+- [CRDT Concepts（Yorkie 官方文档）](https://yorkie.dev/docs/internals/crdt-concepts) —— **B 官方 SDK 文档**。支撑「Lamport Synced Version Vector（Lamport 时间戳 + 版本向量）用于因果判定」「TimeTicket 由 Lamport 时间戳与 ActorID 组成，提供全局唯一标识与用于冲突解决的全序」等机制细节。
+- [etcd API guarantees（etcd v3.8 文档，2026-07-07 更新）](https://etcd.io/docs/v3.8/learning/api_guarantees/) —— **B 官方文档**。支撑「线性一致读必须走 Raft 共识流程、代价更高（linearizability comes with a cost）」「可按请求配置 `serializable` 读取以换取吞吐、代价是可能读到陈旧数据」「revision 可作逻辑时钟，同 revision 的两个值视为并发修改」。
+- [ASI07: Insecure Inter-Agent Communication（OWASP Top 10 for Agentic Applications 2026）](https://genai.owasp.org/agentic-applications-2026/asi07-insecure-inter-agent-communication/) —— **A 规范/官方文档硬性要求**。支撑「去中心化与不均匀信任使边界安全模型失效」「威胁覆盖传输/路由/发现/语义四层」「防重放需 nonce、会话标识与时间戳」「类型化版本化消息契约与 schema 校验」「网关强制协议版本与能力指纹一致」等安全要求。
+- [Multi-agent coordination patterns: Five approaches and when to use them（Anthropic, 2026-04-10）](https://claude.com/resources/articles/multi-agent-coordination-patterns) —— **B 官方厂商文档**。支撑「五种协调模式（Generator-verifier / Orchestrator-subagent / Agent teams / Message bus / Shared state）」「agent teams 要求独立性、队友输出可能冲突且共享资源需切分与冲突解决」「共享状态去除协调者单点但会引入反应式循环，需时间预算 / 收敛阈值 / 专职终止判定者」「重复工作与并发写用锁、版本、切分解决」等结论。
+
+> **边界说明**：本篇归纳出的「四类机制（角色分工 / 黑板共享状态 / 仲裁者 / 锁与所有权）」及其组合流程，是**本库归纳**的工程表述，不对应任何单一规范的章节编号；文中所有技术事实（`output_key` 槽位写入、事件可能交错、版本向量与 TimeTicket 的构成、线性一致读的性能代价、`serializable` 读取的取舍、OWASP ASI07 的缓解措施）均取自上述一手文档原文，未做外推。特别注意：**OWASP Agentic Top 10 的条目页为 2026 版，而项目首页 PDF 下载入口在不同时间可能指向旧版**，引用时以条目页为准。本库不臆测具体的仲裁权重公式、租约超时阈值或 schema 字段名。

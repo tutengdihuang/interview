@@ -55,11 +55,57 @@ flowchart TB
 
 ## 二、选型 Checklist
 
+### 立即可做（5 分钟内）
+
 - [ ] 已确认路径和分支是否能预先写清。
 - [ ] 简单脚本、工作流和单次调用有基线结果。
+
+### 本周实践
+
 - [ ] Agent 增加的质量收益与延迟、费用已比较。
 - [ ] 高风险执行仍由确定性校验控制。
+- [ ] 对照 [135-别盲目跟风！到底什么业务适合上Agent](./135-别盲目跟风！到底什么业务适合上Agent.md) 用同一套维度给四个反例打分。
+
+### 进阶挑战
+
+- [ ] 对「强规则高风险」场景做一次红队测试，确认模型无法绕过审批。
+- [ ] 对照 [134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md) 判断哪些核心在反例中反而成为负担。
 
 ## 三、总结（一句话带走）
 
 > **能稳定预先写出的流程，不需要为“智能”引入自主循环。**
+
+## 🔍 深度追问
+
+**Q1：四类反模式分别踩了什么坑？**
+回答要点：固定转换→循环多余；强时延成本→每轮调用叠加尾延迟；强规则高风险→模型不该有最终授权；缺反馈验证→目标不可判定，Agent 只会开放式猜测。一句话：**没有动态收益，循环就是纯成本**。
+
+**Q2：Anthropic 官方有类似的「别用 Agent」建议吗？**
+回答要点：有。《Building effective agents》在「When (and how) to use frameworks」和模式章节反复强调从最简单可行的方案开始，提示链等 Workflow 适合「可干净拆成固定子任务」的场景；2025-09 文章也说「do the simplest thing that works」。
+
+**Q3：为什么高风险写入必须交给确定性服务？**
+回答要点：模型输出是概率性的，无法作为授权凭据。OWASP 2026 把 Agent Goal Hijack（ASI01）、Tool Misuse（ASI02）、Identity & Privilege Abuse（ASI03）列为前三风险。支付、审批、医疗控制应由代码 + 人工二次校验。
+
+**Q4：那这些场景完全不能用模型吗？**
+回答要点：能用，但要放对位置——分类、提取、解释、建议节点；流程与最终授权留给代码和人。先用固定方案设基线，再用同一评测集证明 Agent 是否真的改善难例。
+
+## ⚠️ 常见误区
+
+1. **「坚决不能用」当成绝对禁令**：原文已说明这是选型警示，不是禁令；模型仍可在节点里帮忙。
+2. **只看能力不看成本**：动态循环会增加尾延迟与费用，必须先测基线。
+3. **缺验证还硬上 Agent**：没有可检查的目标和终止条件，等于让系统「开放式猜」。
+
+## ⏰ 时效更新（2026-11）
+
+- Anthropic 2024-12 原文已加注工具生态变化；其核心建议「从最简单方案开始」仍有效。
+- OWASP 2026 Top 10 for Agentic Applications 把目标劫持、工具误用、身份权限滥用、记忆投毒列为高风险项，为「高风险写入需确定性校验」提供规范依据。
+- Anthropic 2026-04《Trustworthy agents in practice》给出 Plan Mode 等人在回路实践，可作为高风险场景的落地参考。
+
+## 📚 来源与边界
+
+- [Building effective agents（Anthropic, 2024-12-19）](https://www.anthropic.com/engineering/building-effective-agents) —— B 官方厂商博客：固定子任务用 Workflow、简单优先的建议。
+- [Effective context engineering for AI agents（Anthropic, 2025-09-29）](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) —— B 官方厂商博客：「do the simplest thing that works」与 hybrid 策略。
+- [OWASP Top 10 for Agentic Applications 2026 · ASI01–ASI03](https://genai.owasp.org/top-10-for-agentic-applications-2026/) —— A 规范：目标劫持 / 工具误用 / 权限滥用风险。
+- [Trustworthy agents in practice（Anthropic, 2026-04-09）](https://www.anthropic.com/news/trustworthy-agents) —— B 官方厂商博客：人在回路与权限配置。
+- [135-别盲目跟风！到底什么业务适合上Agent](./135-别盲目跟风！到底什么业务适合上Agent.md) —— D 本库互链：与本篇共用一套评分维度。
+- 四类反模式的具体清单为 **D 本库归纳**；「 decisively not 」的措辞属选型修辞（**C 工程共识**）。

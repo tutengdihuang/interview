@@ -66,3 +66,90 @@ flowchart TB
 ## 四、总结（一句话带走）
 
 > **消息可能丢，业务事实不能靠消息猜。**
+
+---
+
+## 🔍 深度追问
+
+> 本篇视角是**一致性协议**：用什么机制把「多 Agent 的协作状态」当成一个真正的分布式系统来治理——状态机、逻辑时钟、因果序、条件写入。重复副作用的工程处置见 [57｜多 Agent 并行协作，如何避免结果打架？](./57-多%20Agent%20并行协作，如何避免结果打架？.md)；角色与裁决机制见 [81｜多 Agent 协同如何防冲突？](./81-多Agent协同如何防冲突？.md)。
+
+**Q1：多 Agent 协作的一致性，和普通数据库的一致性，有区别吗？**
+
+回答要点：**存储层的一致性和语义层的一致性不是一回事**。数据库保证的是「存储的原子性、隔离性、持久性」，Agent 协作还要额外保证「语义层的只执行一次（exactly-once effect）」——而且这个语义不是数据库给的，是**业务系统**给的：数据库可以保证「扣款操作被原子地执行了 N 次」，但「用户只想被扣 1 次」这件事只有业务幂等键能保证。原文那句「真正的一致性要看支付服务的最终状态，而非 Agent 的自然语言报告」正是这个意思。另一个区别是**参与方的异质性**：数据库的节点是同质的、被同一个引擎控制的；Agent 是异质的、各自有不同模型和工具的自治实体，协议上只能约束**可观测的接口**（状态码、schema、幂等键），管不了「Agent 脑子里在想什么」。
+
+**Q2：「严格可串行化」这种术语，在 Agent 场景里怎么落地？**
+
+回答要点：先建立层级再选级别。Jepsen 的一致性模型参考页给出了完整的蕴含链：**strict serializable 蕴含 serializable 与 linearizability；linearizability 蕴含 sequential consistency；sequential consistency 蕴含 causal consistency**。多对象事务一侧，strict serializable 蕴含 serializable，进而蕴含 repeatable read 与 snapshot isolation。对 Agent 协作的映射是：**只有「单一权威状态 + 单点写入 + 同步回读」才能拿到接近 linearizable 的语义**；一旦允许多个 Agent 在各自上下文里基于不同快照做决定，退化到 causal 甚至 snapshot isolation 就是必然的。实践中的做法是**按对象选级别**：金额、库存这类单对象写用条件写入（等效于 linearizable 单对象语义）；跨对象的汇总视图用快照（读自己的快照，接受不一致）；日志/审计类用只追加 + 单调序。**关键不是选最强的，是明确说出每个对象处于哪一级**。
+
+**Q3：版本号和逻辑时钟有什么区别？Agent 系统该用哪个？**
+
+回答要点：**版本号解决「并发写」**，逻辑时钟解决「因果顺序」。混用会出错。Cosmos DB 的乐观并发控制是最直观的对照：每个 item 有系统生成的 `_etag`，客户端用 `if-match` 头带上读到的 `_etag`，服务端比对——匹配则更新，不匹配则返回 **HTTP 412 Precondition Failed**，客户端重新读取当前版本再决定。这是纯粹的「版本号 + 条件写入」，它**不能告诉你两个操作谁先谁后**，只能告诉你「你手上这份已经过期了」。当需要判断「A 的写是否发生在 B 的读之前」（因果关系而非并发关系）时，才需要逻辑时钟：Lamport 逻辑时钟给出 happens-before 的偏序，Vector Clock 保留每个参与者的分量从而能**区分并发与因果**，Hybrid Logical Clock（HLC）则把物理时钟与逻辑时钟混合，让时间戳贴近 NTP 又保留因果判定。选型建议：**业务对象用版本号（够用且便宜）；需要跨 Agent 推理因果链时再引入 Vector Clock / HLC**。
+
+**Q4：「语义指纹去重」为什么行不通？原文的批评对吗？**
+
+回答要点：对，而且可以说原文点到了要害。原文说「自然语言相似不能替代业务幂等键：两笔描述相同的合法订单可能应各执行一次」——这是**假阴性**风险（把两次合法执行误判成重复）。但还有另一半，原文没展开：**假阳性**风险——两笔描述相似却**互斥**的请求（例如「给 A 退款」和「给 B 退款」措辞相近、但对象不同）如果被指纹去重，就漏掉了一次合法执行。语义指纹还有一个更根本的问题：**它不参与权威状态**。Agent A 说「我处理过了」和支付服务说「这条流水已入账」，是两回事；后者是权威的。指纹最多用于**提示**（「这条看起来像之前那条」），不能用于**决策**。
+
+**Q5：多个 Agent 各自带一份上下文副本，怎么保证它们看到的是同一个世界？**
+
+回答要点：靠**共享状态 + 单调序 + 权威读**三件事。第一，共享状态要有全局单调递增的版本标识；etcd 的做法是给每次修改 KV 的操作分配一个单一递增的 **revision**，并明确说明「revision 可用作逻辑时钟，revision 更大的值是在更小之后被修改的，**revision 相同的两个值被认为是被并发修改的**」——这句判定直接给出了「并发」的判定标准。第二，读要有明确的一致性档位：etcd 默认保证所有 KV 操作的**严格可串行化**，但明确写了代价——「linearizability comes with a cost」，因为线性化请求必须走 Raft 共识；客户端可以按请求把一致性模式设为 `serializable`，用「可能读到陈旧数据」换吞吐。第三，Agent 侧不能靠互相转述来同步状态——Anthropic 的多 Agent 实践里，子 Agent 产出写成文件系统 artifact 后**只回传轻量引用**，避免 "game of telephone"：每个 Agent 自己去读权威源，而不是从同伴的复述里建立世界观。
+
+## ⚠️ 常见误区
+
+**误区一：把「收到成功消息」当成一致性的判据。**
+
+消息可能重复、延迟、丢失，甚至可能在 Agent 侧被误读。判定必须落在**权威系统的最终状态**上——原文这句是全文最硬的一句结论，实践时要贯彻到底：任何「成功/失败」结论都要能追到一个可回读的业务凭据（收据、流水号、版本号），而不是靠上游 Agent 的自然语言汇报。
+
+**误区二：以为有了版本号就等于一致了。**
+
+版本号只解决「覆盖写」。它不解决重复执行（两个 Agent 都基于同一个正确版本做出同一个写动作）、不解决语义互斥（都决定退款）、也不解决「谁先谁后」的因果判定。把版本号当成一致性方案的全部，是把最简单的一层当成了整体。
+
+**误区三：为了「一致性」把所有写都串行化。**
+
+严格可串行化的代价是明确的：线性化写必须走共识流程，延迟和吞吐都会掉。更常见的错误是用一把全局大锁把所有 Agent 的写排队——这会把并行收益全部抹掉。正确做法是**按对象分片定级别**：真正需要强一致的少数关键对象走强一致路径，其余走乐观/快照路径。**一致性是按对象谈的，不是全局开关。**
+
+**误区四：把「Agent 说自己完成了」写进状态机。**
+
+原文要求异构 Agent 统一返回 schema（状态、证据、业务流水号、错误类别）并说「不能只汇总『做完了』」，这个要求经常被简化成「统一成 JSON 就行」。真正的要点是**状态必须由证据支撑**：只有「业务流水号在权威系统里能查到」才能标 success；「Agent 报告成功」最多标 `reported_success`，进入待核验状态。**自报状态和事实状态要分两栏存。**
+
+## ✅ Checklist
+
+### 立即可做（5 分钟内）
+
+- [ ] 检查协作状态表：每个状态是不是都只有一个字段？如果只有「done / failed」，说明缺了「自报状态」与「事实状态」的区分。
+- [ ] 找出当前所有「以 Agent 汇报为准」的判定点，标出来改成「以权威系统回读为准」。
+- [ ] 确认重试路径用的是**同一个幂等键**（不是每次新生成），并检查有没有人在超时后直接换键重试。
+- [ ] 检查共享状态的更新是否带基准版本；没有的话，至少给关键对象加上版本字段。
+
+### 本周实践
+
+- [ ] 为每个协作对象明确标注**一致性等级**（强一致单对象 / 条件写入 / 快照读 / 最终一致），写进设计文档，避免「全局一致」的含混表述。
+- [ ] 引入 revision 式的全局单调版本标识到共享状态，让「并发修改」可被机器判定，而不是靠时间戳猜。
+- [ ] 为 Agent 返回结果定义统一 schema，并把「事实状态」与「自报状态」分列；只有带业务凭据的才能写事实状态。
+- [ ] 把「超时 → 回读权威状态 → 决定重试或标记成功」固化成代码路径，而不是每次靠人临场判断。
+- [ ] 把跨 Agent 的状态同步从「互相转述」改为「引用权威源」：子 Agent 产出落盘，主 Agent 按引用读取。
+
+### 进阶挑战
+
+- [ ] 为需要因果判定的场景引入 Vector Clock 或 HLC：能区分「A 因 B」与「A 与 B 并发」，而不是只比大小。
+- [ ] 引入一致性模型的显式测试：用历史（history）记录 + 不变式检查，验证系统没有违反自己声称的一致性级别。
+- [ ] 把「自报成功」做成分级状态机：`reported → verified → committed`，并对卡在 `reported` 的任务设超时告警。
+- [ ] 设计跨 Agent 的快照读：让一组 Agent 读到同一 revision 的世界视图，避免「各读各的」造成的不一致假设。
+
+## ⏰ 时效更新（2026-11）
+
+- **etcd 的 v3.8 文档已在 2026-07-07 更新**，其中对一致性档位的表述是当前最值得引用的口径：KV API 保证**持久性与严格可串行化**（这被称作分布式事务数据库中最强的隔离保证）；**线性化读要走 Raft 共识流程，代价明确**；客户端可按请求把一致性模式设为 `serializable`，以「可能读到相对于 quorum 陈旧的数据」换取去掉线性化访问的性能代价。此外文档明确 **watch 操作不保证线性一致性**，用户需要自行核对 watch 事件的 revision 以保证与其他操作的顺序——这一条对「用事件流驱动多 Agent」的场景很关键。文档还给出了 **revision 作为逻辑时钟** 的正式定义（同 revision 即并发修改），可以直接用作「并发判定标准」的引用来源。
+- **Jepsen 的一致性模型参考页**提供了可引用的层级关系：**strict serializable 蕴含 serializable 与 linearizability；linearizability 蕴含 sequential consistency；sequential consistency 蕴含 causal consistency**；多对象一侧 strict serializable 蕴含 serializable，进而蕴含 repeatable read 与 snapshot isolation。文档同时澄清了「real-time order」的含义——依赖一个假想的、完美同步的全局时钟，与只跟踪因果顺序的时钟相对。把这个层级讲清楚，是面试里区分「一致性」与「最终一致」的最短路径。
+- **Cosmos DB 的官方乐观并发控制文档**给出了工业级实现的完整形态：每个 item 有系统生成的 `_etag`，服务端在每次更新时自动更新其值；客户端用 `if-match` 请求头做条件更新；**`if-match` 不再是当前值时，服务端返回 HTTP 412 Precondition failure**，客户端可重新读取当前版本或用自己持有的 `_etag` 覆盖。文档还指出两个值得引用的细节：**存储过程中的 `_etag` 隐式检查**，一旦检测到冲突就回滚整个事务并抛出异常；以及**多区域写入账户**下，辅区域本地提交后在主区域合并，若冲突解决策略拒绝新数据，则辅区域回滚到原始数据与 `_etag`。这三点说明「乐观并发 + 条件写入」在多写者场景下也需要冲突解决策略兜底。
+- **Agent 侧的实践在 2026 年进一步收敛到「引用而非复述」**：Anthropic 的多 Agent 研究系统明确让子 Agent 把产出写入文件系统 artifact 后只回传轻量引用，明确目的是避免 "game of telephone"（传话游戏）造成的信息衰减。对应到一致性视角：**每个 Agent 应能自己回读权威源，而不是依赖同伴转述的状态**。同时，A2A 协议在「任务产物变更」上的口径是：由**客户端**管理 artifact 版本链（每个新 artifact 链接到上一个），服务端不追踪产物变更——这为「多 Agent 协作产物的版本权威归谁」提供了一个可直接引用的协议级答案。
+- **OWASP ASI07** 给一致性补了一条安全约束：Agent 之间的消息缺少完整性校验时会出现**「语义脑裂」**——同一条指令被不同 Agent 解析成不同意图，产生各自看似合理的冲突动作；官方给出的缓解是**对消息做数字签名、对 payload 与 context 一起哈希、校验是否存在隐藏或被篡改的自然语言指令**，以及**用 nonce、会话标识和时间戳做 Agent 感知的防重放**。落到一致性视角：**消息本身也需要版本与身份，否则「一致性」只是多个错误视图的一致。**
+
+## 📚 来源与边界
+
+- [etcd API guarantees（etcd v3.8 文档，2026-07-07 更新）](https://etcd.io/docs/v3.8/learning/api_guarantees/) —— **B 官方文档**。支撑「KV API 保证持久性与严格可串行化」「线性化请求必须走 Raft 共识流程、代价更高（linearizability comes with a cost）」「可按请求配置 `serializable` 读取以换吞吐、可能读到陈旧数据」「watch 不保证线性一致、需自行核对 revision」「revision 可作逻辑时钟、同 revision 视为并发修改」「操作完成的定义是经共识提交并持久化」等表述。
+- [Consistency Models（Jepsen 一致性模型参考）](https://jepsen.io/consistency/models) —— **C 工程共识**（业界公认的模型定义来源）。支撑「strict serializable 蕴含 serializable 与 linearizability；linearizability 蕴含 sequential consistency；sequential consistency 蕴含 causal consistency」「多对象侧 strict serializable 蕴含 serializable，进而蕴含 repeatable read 与 snapshot isolation」「real-time order 的定义基于假想的全局同步时钟」。
+- [Transactions and optimistic concurrency control（Azure Cosmos DB 官方文档）](https://learn.microsoft.com/en-us/azure/cosmos-db/nosql/database-transactions-optimistic-concurrency) —— **B 官方厂商文档**。支撑「`_etag` 由服务端在每次更新时自动生成与更新」「用 `if-match` 头做条件更新」「不匹配时返回 HTTP 412 Precondition failure，客户端需重新读取当前版本」「存储过程中 `_etag` 隐式检查，冲突则回滚并抛异常」「多区域写入下辅区域本地提交后在主区域合并，拒绝则回滚原始数据与 `_etag`」。
+- [Life of a Task（A2A 官方协议文档）](https://a2a-protocol.org/latest/topics/life-of-a-task/) —— **A 规范/官方文档硬性要求**。支撑「artifact 版本链由客户端管理、服务端不追踪产物变更」「客户端负责决定哪个版本可接受、后续交互使用最新版本」「服务 Agent 在歧义时应返回 `input-required` 请求澄清」。
+- [ASI07: Insecure Inter-Agent Communication（OWASP Top 10 for Agentic Applications 2026）](https://genai.owasp.org/agentic-applications-2026/asi07-insecure-inter-agent-communication/) —— **A 规范/官方文档硬性要求**。支撑「语义脑裂：同一指令被不同 Agent 解析为不同意图产生冲突动作」「消息数字签名、对 payload 与 context 一起哈希、校验隐藏或被篡改的自然语言指令」「nonce + 会话标识 + 时间戳的 Agent 感知防重放」「类型化版本化消息契约」等要求。
+- [How we built our multi-agent research system（Anthropic Engineering）](https://www.anthropic.com/engineering/multi-agent-research-system) —— **B 官方厂商文档**。支撑「子 Agent 产出写入文件系统 artifact 后只回传轻量引用以避免 game of telephone」「Agent 应自行回读权威源而非依赖同伴转述」这一实践口径。
+
+> **边界说明**：本篇提出的「按对象标注一致性等级」「自报状态与事实状态分列」以及「状态机 `reported → verified → committed`」这套落地方式，是**本库归纳**的工程表述，不对应任何规范中的章节名或字段名；文中所有技术事实（etcd 的一致性档位与代价、revision 的逻辑时钟定义、Jepsen 的模型蕴含链、Cosmos DB 的 `_etag` / `if-match` / HTTP 412 语义、A2A 的 artifact 版本链归属、OWASP ASI07 的缓解措施）均取自上述一手文档原文，未做外推。**Jepsen 的模型层级是理论定义，不是对任何具体系统的实测结论；etcd v3.8 文档当前标注为 DRAFT 状态**（其站点说明稳定版文档在 v3.7），引用时需注意版本口径。本库不臆测具体的 revision 保留窗口、超时阈值或 schema 字段名。

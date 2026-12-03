@@ -4,6 +4,8 @@
 
 > 对应[原始材料](../origanl/70-LangGraph中断机制怎么设计.md)。以下按 [LangGraph 官方文档](https://docs.langchain.com/oss/python/langgraph/interrupts) 理解中断与恢复；具体 API 随版本变化。
 
+> **本篇视角**：LangGraph 中断的落地设计与官方 interrupt 规则。状态流转的面试讲法在 [94](./94-LangChain与Graph面试解析.md)，框架选型在 [68](./68-智能体框架怎么选？.md)。
+
 ---
 
 ## 🎯 一句话定位
@@ -54,6 +56,24 @@ Graph 需要 checkpointer 保存状态，并用稳定的任务/线程标识关�
 
 **自检：**审批等待一小时后订单状态已变化，能直接执行原计划吗？
 
+### 官方 interrupt 规则（面试加分点）
+
+生活比喻：中断像高铁的“临停待命”——车停在站台（检查点），但乘客（业务事实）可能已换，发车前要重新检票。官方文档给出几条硬规则，正好对应上面的落地细节：
+
+- **checkpointer 是前提**：人在回路要求能在任意点查看状态并从该点恢复，官方 checkpointers 文档明确它是 HITL 的必要条件；生产用持久后端（如 Postgres/Mongo），测试用 InMemorySaver。
+- **不要用 try/except 包裹 interrupt、不要重排节点内 interrupt 调用**：否则恢复时顺序错乱。
+- **不要在 interrupt 里返回复杂值**：返回可审查的简单字段（操作、目标、金额、依据、过期时间）。
+- **中断前的副作用必须幂等**：因为恢复后节点会从函数开头重跑，写操作要放到审批后的安全节点并带幂等键。
+- **拒绝分支要明确**：审批结果交回后端校验后再决定续跑还是结束，不能信前端的 `approved=true`。
+
+```text
+审批点 = 持久化检查点 + 认证外部输入 + 恢复后重查事实
+```
+
+### ⏰ 时效更新（2026-11）
+
+官方 interrupts 文档当前把“不要 while True 式循环套 interrupt”“副作用幂等”等列为明确规则；checkpointers 文档补充了持久 durability 模式。官方 langgraph≥1.2 提供 alpha 的优雅停机（处理 SIGTERM 并保存可恢复检查点），若涉及中断期间停机恢复要核对版本与 alpha 状态，别当稳定特性写。
+
 ---
 
 ## 三、落地 Checklist
@@ -66,3 +86,41 @@ Graph 需要 checkpointer 保存状态，并用稳定的任务/线程标识关�
 ## 四、总结（一句话带走）
 
 > **中断解决“等人”，恢复后的业务校验解决“还能不能做”。**
+
+## 🔍 深度追问
+
+1. **中断只是前端弹窗吗？** 要点：不是；中断是运行到审批点保存可恢复状态、等待认证输入再按原线程续跑。
+2. **checkpointer 为什么是前提？** 要点：HITL 需要在任意点查看状态并从该点恢复，没有检查点无法续跑；生产用持久后端。
+3. **恢复后为什么要重查订单状态？** 要点：审批等待期间业务事实可能变化，旧状态可能失效，必须重新校验。
+4. **中断前调用过写接口会怎样？** 要点：节点会从函数开头重跑导致重复副作用，因此写操作要放审批后并幂等。
+5. **能信前端传来的 `approved=true` 吗？** 要点：不能；身份、权限、是否重复提交由后端校验，前端只展示审批内容。
+
+## ⚠️ 常见误区
+
+- **把中断当简单弹窗**：不做状态持久化，服务重启后审批全丢。
+- **while True 套 interrupt**：官方明确禁止的非确定性反模式，改用条件边。
+- **恢复就直接用旧状态**：等待期间订单/规则可能变了，必须重查。
+
+## ✅ Checklist
+
+**立即可做（5 分钟内）**
+- [ ] 确认中断点有持久任务/线程 ID 与待审批参数。
+- [ ] 列出返回给前端的可审查字段（操作/目标/金额/依据/过期）。
+- [ ] 写出“恢复后重查订单”的一句断言。
+
+**本周实践**
+- [ ] 用持久 checkpointer 跑一次中断→恢复，验证状态正确。
+- [ ] 检查中断前无写副作用，写操作移到审批后。
+- [ ] 实现拒绝分支，并断言不会误执行写操作。
+
+**进阶挑战**
+- [ ] 对照官方 interrupt 规则逐条审查现有实现是否合规。
+- [ ] 核对 langgraph≥1.2 优雅停机的 alpha 状态，评估是否用于停机恢复。
+
+## 📚 来源与边界
+
+- [LangGraph Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts) —— B：中断规则、不要在循环中 interrupt、副作用幂等，支撑官方规则段。
+- [LangGraph Checkpointers](https://docs.langchain.com/oss/python/langgraph/checkpointers) —— B：checkpointer 是 HITL 必要条件，支撑状态恢复说明。
+- [LangGraph Graph API：Re-execution and idempotency](https://docs.langchain.com/oss/python/langgraph/graph-api) —— B：节点重跑范围，支撑重复副作用解释。
+- [LangGraph 中文文档：持久化执行](https://docs.langchain.org.cn/oss/python/langgraph/durable-execution) —— B：优雅停机为 alpha、需 langgraph≥1.2，用于时效更新。
+- 本库归纳：高铁临停比喻与审批字段清单为教学整理，非官方强制字段。

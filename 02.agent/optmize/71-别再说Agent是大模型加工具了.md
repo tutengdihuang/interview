@@ -53,10 +53,55 @@ flowchart TB
 
 ## 二、辨别 Checklist
 
+### 立即可做（5 分钟内）
+
 - [ ] 流程路径与分支由谁决定已说明。
 - [ ] 工具调用之后会读取结果并决定后续动作。
+
+### 本周实践
+
 - [ ] 动态决策有权限、预算和停止条件。
+- [ ] 用 [246-Agent和Workflow到底有啥区别](./246-Agent和Workflow到底有啥区别.md) 的三条样例核对分类。
+
+### 进阶挑战
+
+- [ ] 对照 [134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md)，检查四大核心是否真的协同而非堆叠。
+- [ ] 给同一任务分别写 Workflow 版与 Agent Loop 版，量化成本 / 延迟 / 完成率差异。
 
 ## 三、总结（一句话带走）
 
 > **模型加工具可以是工作流节点；Agent 的关键是有反馈的目标执行。**
+
+## 🔍 深度追问
+
+**Q1：「大模型 + 工具」这个说法到底错在哪？**
+回答要点：它只描述了组件，没描述控制流。Anthropic 的 augmented LLM（检索 + 工具 + 记忆）是「积木」，Workflow 是预定义代码路径，Agent 是 LLM 动态决定流程与工具。比喻：发动机 + 轮子不等于汽车，还得有司机和路线决策。
+
+**Q2：这个误读会导致什么工程后果？**
+回答要点：一是给固定流程硬塞循环，成本与尾延迟失控；二是以为接了工具就有反馈，结果工具返回没人读、错误没人兜；三是权限与停止条件缺失。Anthropic 明确建议「do the simplest thing that works」，能固定就别动态。
+
+**Q3： augmented LLM 和 Agent 是什么关系？**
+回答要点：增强型 LLM（能检索、调工具、存记忆）是 Agent 的构建基块，但单独一次增强调用不构成 Agent。Agent 还要有目标、状态、反馈循环和停止条件。原文「模型是推理组件，Agent 是运行系统」正是这个意思。
+
+**Q4：怎么向业务方解释「不是加个模型就智能」？**
+回答要点：用发票例子——固定 OCR → 校验 → 入库用 Workflow 更稳；只有资料不足时自己决定补查订单、问用户，才需要 Agent 决策。把收益 / 成本 / 风险摆出来，比术语之争有用。
+
+## ⚠️ 常见误区
+
+1. **堆工具 = Agent**：工具数量不等于自主决策；没有反馈读取就是流水线。
+2. **「只调一次工具不算 Agent」绝对化**：原文已指出这是人为划界，行业术语不统一，应看控制流与反馈。
+3. **忽视动态循环的成本**：Anthropic 指出动态让成本和风险更难预测，必须设预算与权限。
+
+## ⏰ 时效更新（2026-11）
+
+- Anthropic 2024-12 原文已自注工具生态变化，指向 Managed Agents 文档。
+- Anthropic 2025-09 把 agentic systems 简化为「LLM 在循环中自主使用工具」，但同一篇强调「do the simplest thing that works」——纠偏时别把简化定义当「必须加循环」。
+
+## 📚 来源与边界
+
+- [Building effective agents（Anthropic, 2024-12-19）](https://www.anthropic.com/engineering/building-effective-agents) —— B 官方厂商博客：augmented LLM 是基块、Workflow / Agent 架构区分、简单优先建议。
+- [Effective context engineering for AI agents（Anthropic, 2025-09-29）](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) —— B 官方厂商博客：简化定义与 hybrid 策略。
+- [OWASP Top 10 for Agentic Applications 2026 · ASI02 Tool Misuse](https://genai.owasp.org/top-10-for-agentic-applications-2026/) —— A 规范：工具误用是正式风险项，佐证「加工具」需配权限。
+- [246-Agent和Workflow到底有啥区别](./246-Agent和Workflow到底有啥区别.md) —— D 本库互链。
+- [134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md) —— D 本库互链。
+- 「误读导致的三类后果」为 **D 本库归纳**；术语边界分歧为 **C 工程共识**。

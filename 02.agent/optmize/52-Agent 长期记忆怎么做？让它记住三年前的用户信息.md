@@ -62,11 +62,57 @@ flowchart TB
 
 ## 四、落地 Checklist
 
+### 立即可做（5 分钟内）
+
 - [ ] 每条长期事实附来源、时间、范围和当前状态。
 - [ ] 临时偏好不会无条件覆盖长期偏好。
+
+### 本周实践
+
 - [ ] 用户可查看、更正或删除保存的信息。
 - [ ] 精确业务状态从权威系统查询。
+- [ ] 用「喜欢甜咖啡 → 已戒糖」一条样例，跑通写入、检索、失效全流程。
+
+### 进阶挑战
+
+- [ ] 建立跨天冲突回归集，统计错记率与删除生效时间。
+- [ ] 给记忆写入加权限校验与投毒检测，对照 OWASP ASI06。
 
 ## 五、总结（一句话带走）
 
 > **可靠记忆是可治理的事实状态，不是越积越多的聊天文本。**
+
+## 🔍 深度追问
+
+**Q1：新旧偏好同时被检索到，谁说了算？**
+回答要点：按 `observed_at`/`valid_from`/`valid_to` 和「更正关系」判断，而不是按向量相似度。用户明确更正时把旧条目标失效并保留时间线；过敏等高影响信息要回查原话与适用条件。铁律是**当前明确指令 > 历史画像**。
+
+**Q2：工作记忆、情景记忆、语义记忆、程序性记忆分别存什么？**
+回答要点：工作记忆=当前会话上下文与任务状态；情景记忆=带时间的事件片段；语义记忆=确认过的稳定事实；程序性记忆=「该怎么做」的规则与技能。生活比喻：手里正看的纸 / 旅行日记 / 通讯录 / 开车的肌肉记忆。MemGPT 论文把前两者对应为 main context 与 external context；LangMem SDK 把三类做成 semantic / episodic / procedural；Zep 2026-11 又把程序性记忆做成可版本化的 Agent Skills。
+
+**Q3：文件型记忆和数据库型记忆怎么取舍？**
+回答要点：文件型（Markdown / CLAUDE.md）人眼可读、能进 Git 版本管理，适合制度与规范，但海量事实的相似检索与并发更新弱；数据库 / 向量库擅长召回、权限与事务，却不容易审计。生产常见混合方案：规范放文件、事实放库。见本库 [05-Agent记忆不用向量库试试文件式方案](./05-Agent记忆不用向量库试试文件式方案.md) 与 [93-Wiki做Agent大脑已经不够用了](./93-Wiki做Agent大脑已经不够用了.md)。
+
+**Q4：怎么证明记忆系统没有在「胡记」？**
+回答要点：造跨时间冲突、用户撤回、同名实体、无关噪声四类样例，量错记率、漏记率、错误引用率和删除生效时间。Mem0 论文用 LOCOMO 的单跳 / 时间 / 多跳 / 开放域四类问题做横向对比，可借鉴其评测维度。
+
+## ⚠️ 常见误区
+
+1. **把「存得久」等同于「记得准」**：向量相似度不判断有效期，三年前的甜咖啡会和昨天的戒糖一起挤进上下文。
+2. **删除只删主表**：向量索引、摘要、副本没同步清，用户说「忘了」它还在——俗称记忆界的「删了但没完全删」。
+3. **把「越新越可信」当万能规则**：对过敏、用药等事实，时间戳不是裁决依据，必须核原话与适用条件。
+
+## ⏰ 时效更新（2026-11）
+
+- Anthropic 2025-09-29 的 context engineering 文章把 compaction 列为长程一致性的首选手段，并强调「just-in-time」按需取数而非全量预载。
+- LangChain 2025-02-18 发布 LangMem SDK，明确 semantic / episodic / procedural 三类记忆分层。
+- Zep 研究页显示 2026-11 新增 Agent Skills 论文（arXiv:2611.01386），把程序性记忆从基准带到生产。
+
+## 📚 来源与边界
+
+- [Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory（arXiv:2504.19413）](https://arxiv.org/abs/2504.19413) —— B 官方论文：抽取→整合→检索流水线；LOCOMO 上相对 OpenAI 提升约 26%、p95 延迟降 91% 等数字出处。
+- [Effective context engineering for AI agents（Anthropic, 2025-09-29）](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) —— B 官方厂商博客：compaction、按需检索与「最小高信号 token 集」原则。
+- [LangMem SDK for agent long-term memory（LangChain, 2025-02-18）](https://blog.langchain.com/langmem-sdk-launch/) —— B 官方厂商博客：语义 / 情景 / 程序三类记忆的定义。
+- [Zep Research（2025 时序知识图谱论文与 2026-11 Agent Skills）](https://www.getzep.com/research/) —— B 官方厂商研究页：事实保留「何时为真 / 何时学到」两条时间线，冲突时关闭旧事实而非覆盖。
+- [OWASP Top 10 for Agentic Applications 2026 · ASI06 Memory & Context Poisoning](https://genai.owasp.org/top-10-for-agentic-applications-2026/) —— A 规范：持久化记忆投毒是正式风险项，写入需按信任级别隔离。
+- 记忆字段清单（`subject`/`predicate`/`valid_from` 等）与四层命名属 **C 工程共识 / D 本库归纳**，各框架字段名并不统一。

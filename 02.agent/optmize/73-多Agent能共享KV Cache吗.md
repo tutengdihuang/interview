@@ -59,3 +59,66 @@ flowchart TB
 ## 四、总结（一句话带走）
 
 > **多 Agent 可以共享部分前缀计算，但不能共享彼此的业务结论。**
+
+---
+
+## 🔍 深度追问
+
+1. **面试官问“多个 Agent 能不能共享 KV Cache”，第一句怎么答？**
+   回答要点：先给出限定条件——**默认按请求隔离；若推理服务支持前缀缓存，相同 token 前缀的计算可以复用**。vLLM 的 Automatic Prefix Caching 文档明确：新查询与已有查询共享相同前缀时可直接复用 KV Cache，跳过共享部分的计算；SGLang 的 RadixAttention 则在 radix tree 中用 LRU 策略跨调用复用。
+
+2. **为什么“同一套系统提示”不一定命中缓存？**
+   回答要点：前缀匹配是**逐 token 精确匹配**，不是语义相似。工具定义顺序、空格、时间戳、随机 ID 任一变化都会破坏前缀。生活比喻：前缀缓存像复印机的“按原稿第一页比对”——差一个标点就重新扫；例子：把 `当前时间: 2026-11-29` 放在系统提示开头，会让每次请求的公共前缀长度变成 0。
+
+3. **前缀缓存能降低生成延迟吗？**
+   回答要点：主要降低**预填充（prefill）**阶段，不降低解码阶段。vLLM 文档明确说明：APC 只减少处理查询的时间，若大部分时间花在生成长答案上，收益很小。面试中说“缓存让生成变快”是不精确的。
+
+4. **多 Agent 的权限不同，缓存会不会串味？**
+   回答要点：这属于隔离与正确性问题，不能靠应用层直接传 KV 状态解决。前缀复用必须由推理服务在调度层保证隔离；若不同 Agent 的权限上下文不同，不能为了凑前缀而省略权限说明。缓存复用的是计算，不是把某个用户的私有上下文交给另一个用户。
+
+5. **前缀缓存与语义缓存怎么区分？**
+   回答要点：前缀缓存是推理层、精确 token 匹配、只省计算；语义缓存是应用层、向量相似度匹配、可能完全跳过模型并复用答案，因此必须额外校验权限、时效与业务对象。SGLang 的 radix tree 与 vLLM 的 APC 都属于前者。
+
+## ⚠️ 常见误区
+
+- **“同一模型、同一系统提示就一定能共享 KV Cache。”** 还要看框架是否支持、前缀是否逐 token 一致、缓存是否还在生命周期内。
+- **“共享 KV Cache 等于共享会话状态。”** 不是。任务进度、权限、业务结论属于应用层状态，不随 KV 复用而共享。
+- **“前缀缓存能加速长回答生成。”** 它优化 prefill，不优化 decoding；长回答场景收益有限。
+- **“语义命中也能复用 KV。”** 概念混淆：语义相似的两个 prompt 若 token 前缀不同，不会命中前缀缓存。
+
+## ✅ Checklist
+
+### 立即可做（5 分钟内）
+
+- [ ] 确认当前推理框架是否启用前缀缓存（如 vLLM 的 `enable_prefix_caching`）。
+- [ ] 把稳定不变的系统提示与工具 schema 放到 prompt 最前面。
+- [ ] 检查系统提示里有没有时间戳、随机 ID 等破坏前缀的内容。
+
+### 本周实践
+
+- [ ] 记录一轮请求的缓存命中 token 数、首 token 延迟与总费用。
+- [ ] 在相同系统提示、不同用户问题的两个请求上验证是否命中前缀缓存。
+- [ ] 梳理应用层的语义缓存，单独加上权限与时效校验。
+
+### 进阶挑战
+
+- [ ] 读 SGLang RadixAttention 博客，画出 radix tree 分支复用示意。
+- [ ] 测量长回答场景下 APC 的收益，验证“只省 prefill”的结论。
+- [ ] 设计一个多租户压测，确认缓存隔离不会泄露跨用户上下文。
+
+## ⏰ 时效更新（2026-11）
+
+- vLLM 自动前缀缓存文档最近一次更新显示为 2026-10-13；基础行为未变：共享相同前缀可跳过计算，只优化 prefill 阶段；文档新增了混合 Mamba 模型的共享前缀检查点等细节。
+- SGLang RadixAttention（LMSYS 2024-01 博客与 arXiv:2312.07104）采用 radix tree + LRU，是另一种实现路径；不同引擎实现不同，不要当成统一协议。
+- MCP 2026-07-28 规范把 tasks 移到官方扩展，并要求结果带 `resultType`；这说明 Agent 生态的异步与状态管理仍在演进，缓存与会话状态要分开设计。
+
+## 📚 来源与边界
+
+- [Automatic Prefix Caching（vLLM 官方文档）](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/) —— **B｜官方文档**：共享前缀可复用 KV Cache、只减少 prefill、启用参数与示例负载，支撑深度追问 1、3。
+- [Fast and Expressive LLM Inference with RadixAttention and SGLang（LMSYS 官方博客）](https://www.lmsys.org/blog/2024-01-17-sglang/) —— **B｜官方厂商博客**：radix tree + LRU 跨调用复用 KV Cache，支撑追问 1 与时效更新。
+- [SGLang: Efficient Execution of Structured Language Model Programs（arXiv:2312.07104）](https://arxiv.org/abs/2312.07104) —— **A｜一手论文**：RadixAttention 的自动 KV 复用机制，支撑“实现不同、原理相通”。
+- [Efficient Memory Management with PagedAttention（arXiv:2309.06180）](https://arxiv.org/abs/2309.06180) —— **A｜一手论文**：块表与 KV Cache 动态增长，说明缓存是推理服务层的机制。
+- [MCP Tasks 扩展概览（官方文档）](https://modelcontextprotocol.io/extensions/tasks/overview) —— **A｜规范/官方扩展**：task 句柄与状态与 KV 缓存分属不同层，支撑隔离与状态区分。
+- **D｜本库归纳**：“复印机比对原稿第一页”比喻与本库检查清单为教学归纳。
+
+> 一句话带走：**能共享的是“相同的开头算过的账”，不是“各自脑袋里的结论”。**
