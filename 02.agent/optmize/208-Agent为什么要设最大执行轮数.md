@@ -56,3 +56,51 @@ flowchart TB
 ## 三、总结（一句话带走）
 
 > **预算限制消耗，进展检查限制无效忙碌。**
+
+---
+
+## 🔍 深度追问
+
+1. **最大轮数设多少合适？有没有官方默认值？**
+   回答要点：OpenAI Agents SDK 的 JS 版 `maxTurns` 默认是 10，达到时抛 `MaxTurnsExceededError`；Python 版 `max_turns` 传给 `Runner.run`，传 `None` 可关闭限制。但要强调这是 SDK 的安全默认，不是业务银弹——复杂任务要按类型调。
+2. **一轮（turn）到底怎么算？**
+   回答要点：按 OpenAI Agents SDK 定义，一个 turn 是一次 AI 调用（包含其间可能发生的工具调用），不是一次工具调用。答错这个会让预算设计整个错位。
+3. **为什么不只靠一个轮数上限？**
+   回答要点：轮数只挡"跑太久"，挡不住"每轮都换搜索词却毫无进展"的伪进展，也挡不住费用/时间超支。原文列的四道闸——轮数、时间、费用、工具次数 + 可观察进展——必须一起用。
+4. **预算耗尽时直接报错就行吗？**
+   回答要点：不行。原文要求"安全停止并报告已完成与未完成部分"，保留已有结果、说明卡在哪、交给人工接管，不能给用户"全成或全败"的错觉。
+
+## ⚠️ 常见误区
+
+- **把轮数当唯一刹车**：只限制步数，不限制成本和工具调用次数，Agent 仍能在 10 轮里烧掉大笔 token。
+- **把"模型说我已经检查过"当进展**：进展必须由可观察状态定义（新证据、订单状态变化、缺失字段减少），同义改写不算。
+- **禁用限制图省事**：SDK 允许传 `None`/`null` 关闭上限，但生产环境等于拆掉安全带。
+
+## ✅ Checklist（分层行动清单）
+
+> 上文"二、落地 Checklist"是基础版，下面给分层加强版。
+
+**立即可做（5 分钟内）**
+- [ ] 确认所用 SDK 的轮数参数名与默认值（OpenAI Agents SDK：JS `maxTurns`/Python `max_turns`）。
+- [ ] 写下一句"什么算进展"的可观察定义。
+
+**本周实践**
+- [ ] 给一个任务同时配置轮数、时间、费用、工具次数上限，跑一次超限测试。
+- [ ] 造一个"伪进展"样例（每轮换词、无新证据），验证能否被检测并停止。
+
+**进阶挑战**
+- [ ] 为写操作加幂等键与独立次数/审批门槛。
+- [ ] 给超限路径写单测：断言保留已完成结果、报告未完成项、不继续偷偷执行。
+
+## 📚 来源与边界
+
+- [OpenAI Agents SDK — Running agents（JS，官方）](https://openai.github.io/openai-agents-js/guides/running-agents/) —— B 官方 SDK 文档：`maxTurns` 默认 10、超限抛 `MaxTurnsExceededError`、`signal` 用于取消、传 null 关闭限制。
+- [OpenAI Agents SDK — Runner（Python，官方）](https://openai.github.io/openai-agents-python/zh/ref/run/) —— B 官方 SDK 文档：`max_turns` 定义（一次 AI 调用含其间工具调用）、传 `None` 禁用。
+- [Demystifying evals for AI agents（Anthropic，2026-01）](https://www.anthropic.com/research/demystifying-evals-for-ai-agents) —— B 官方厂商文档：把 transcript 的 n_turns、token 用量列为 tracked metrics。
+- 时间/费用/工具次数联合限制与"可观察进展"定义 —— C 工程共识 / D 本库归纳。
+
+## ⏰ 时效更新（2026-11）
+
+OpenAI Agents SDK 目前同时提供 Python 与 JS 版本：`maxTurns`（JS）默认 10、`max_turns`（Python）语义一致，均可用 `null`/`None` 关闭限制，JS 侧另有 `AbortSignal` 用于取消。原文"轮数是刹车之一"的判断仍成立，但面试时最好报得出具体参数名与默认行为。
+
+> 生活比喻：轮数像燃气灶的定时旋钮——它只管关火，不管锅里是不是已经糊了；还得有人看着"有没有真的在煮熟"（进展检查）。
