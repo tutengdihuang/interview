@@ -156,8 +156,119 @@ func parsePerson(raw string) (Person, error) {
 - [ ] 截断、拒答、字段缺失和超时都有明确处理路径。
 - [ ] 下游只接收通过校验的对象，关键错误可追溯。
 
+### 立即可做（5 分钟内）
+
+- [ ] 翻一遍你们实际用的接口参数名，确认**请求体里到底叫 `output_config.format` 还是 `output_format`**——Anthropic 的**请求体**是 `output_config.format`，而 SDK 的 `client.messages.parse()` **入参名**才是 `output_format`，两者不是一回事，写错就是 `400`。
+- [ ] 给现有的解析代码补一个**失败分支**：模型返回了非法 JSON 或不满足 Schema 时，走"重试 / 降级 / 转人工"里的哪一条——把这条写死，别让它在生产里随机选。
+- [ ] 检查一遍工具调用路径：模型给了一个**参数类型不对**的工具调用时，你是用 Schema 兜住并回一条可纠正的错误，还是直接把异常抛给用户？
+
+### 本周实践
+
+- [ ] 给每条输出契约补上**"可选字段的缺失语义"**：字段没出现，到底是"没这个值"还是"取默认值"？两者的下游处理可能完全相反。
+- [ ] 做一次**保证强度分级**：把你们用到的输出方式按"JSON mode / strict schema / tool calling"分档写清楚——**它们的保证强度不同，混着讲是面试里最常见的失分点**。
+- [ ] 把 Schema 当**契约**管起来：字段改名、类型放宽、枚举增删都走评审并记版本，否则模型侧和解析侧会在某次静默改动后对不上。
+- [ ] 补一条**内容层校验**：Schema 过了不代表事实对。金额、日期、订单号这类字段要回权威系统核对一次再入库。
+
+### 进阶挑战
+
+- [ ] 设计**修复回路**：第一次输出不合格时，把"哪几个字段错了"回灌给模型重试，并统计修复成功率与平均重试次数——这两个数才是真实的质量指标。
+- [ ] 做一次**对抗性 Schema 测试**：故意构造会触发截断、超长字符串、缺字段、多余字段的输入，验证你的解析器是"拒绝并说明"而不是"崩溃或放行"。
+- [ ] 评估**是否该把结构化输出从"文本"换成"工具调用"**：当下游本来就要按动作分发时，直接用工具调用比解析 JSON 更少一层转换。
+- [ ] 建立**格式通过率 vs 业务通过率**两张监控看板，把"模型不听话"和"模型说错话"这两类问题分开看——它们的修法完全不同。
+
 ---
 
 ## 八、总结（一句话带走）
 
 > **JSON 格式正确只是第一关；结构和事实都验收通过，结果才能进入业务流程。**
+
+---
+
+## 🔍 深度追问
+
+（原文「六、深度追问与自测」已给 3 问，以下 5 问是面试官更可能追的**追问链**）
+
+**Q1：厂商都宣传「保证符合 Schema」，那你的程序校验层是不是白写了？**
+
+要点：**没有白写，但职责变了——从「查格式」升级为「查语义与事实」。**
+- 约束解码（constrained decoding）解决的是**语法与结构**问题：字段在不在、类型对不对。它**管不了字段的值对不对**。
+- 所以校验层要盯的三件事变成：① **业务规则**（年龄 18 但身份证算出 19 岁，以谁为准）；② **事实来源**（"18" 确实来自输入文本，而不是模型按"学生年龄"猜的）；③ **下游契约**（下游系统只接受某些枚举值）。
+- 官方文档自己就是这么划分的：OpenAI 的 Structured Outputs 明确把**「拒绝（refusal）」作为独立的一等字段**返回，而不是塞进一个勉强符合 Schema 的结果里——这说明**「形状合法」与「意图被满足」是两件事**。Anthropic 的 Structured Outputs 文档同样把能力拆成 **JSON outputs（`output_config.format`）** 与 **Strict tool use（`strict: true`，保证工具名与入参符合 Schema）** 两个独立开关，官方措辞是"guarantee schema validation on tool names and inputs"——注意它的范围是**工具名与入参**，不是"业务正确"。
+- 面试金句：**约束解码是**语法糖级**保证，业务语义仍要你自己验收——把"模型保证形状"当成"模型保证事实"，是自动化事故的头号来源。**
+
+**Q2：JSON Mode 和 Structured Outputs 到底差在哪？什么时候必须用后者？**
+
+要点：**一个保证「是 JSON」，一个保证「是这份 Schema 的 JSON」。**
+- JSON Mode（OpenAI 侧 `response_format: {"type": "json_object"}`）只承诺输出**可被解析为 JSON**，形状由模型自拟；Structured Outputs（`response_format: {"type": "json_schema", ...}` + `strict: true`）才承诺**严格遵循你给的 Schema**。
+- 判据：**只要下游会按固定字段读值，就必须上 Schema 约束**——因为"是 JSON"不等于"有 `age` 字段"，更不等于"`age` 是整数不是字符串"。
+- 共同点：**两者都不能保证值是对的**。官方文档对 Structured Outputs 的表述也是"guarantees the model will always generate responses that adhere to your supplied JSON Schema"——adhere to schema，止步于此。
+- 补充一个容易被忽略的细节：**拒答（refusal）路径**。当模型因为安全原因拒绝时，Structured Outputs 会给出 `refusal` 字段而不是硬凑一个 Schema 合规对象——你的代码必须显式处理这个分支，否则会把"拒绝"当成"字段缺失"去重试，然后陷入无限重试。
+
+**Q3：不同厂商的 Schema 支持有差异，写 schema 时有什么通用坑？**
+
+要点：**写的是"能跨厂商跑"的子集，不是"JSON Schema 全集"。**
+- **JSON Schema 现行版本是 2020-12**（官方明确"The current version is *2020-12*! The previous version was 2019-09."），核心与校验规范分两份（Core / Validation），并按词汇（vocabulary）拆分：Core、Applicator、Validation、Unevaluated、Format、Metadata、Content、Default。
+- 但**厂商支持的是这个标准的子集**，典型差异：是否支持 `format` 关键字、是否支持 `oneOf`/`anyOf` 组合、`additionalProperties: false` 是否强制、是否支持 `$ref`/`$defs` 递归引用、是否允许可选字段。
+- **可移植的写法**：扁平对象为主、必填字段显式列出、`enum` 枚举代替 `oneOf`、少用深层 `$ref`、把不确定性留给程序校验而不是 Schema。
+- 面试加分点：**主动说"我们的 Schema 以 2020-12 为参照，但按跨厂商最小交集裁剪，并把裁剪清单记录在案"**——这比"我们写了 Schema"专业一个量级。
+
+**Q4：Schema 保证结构了，还需要「有界重试」吗？**
+
+要点：**需要，因为重试要防的不只是格式错。**
+- 不可重试的情况：模型**拒答**（安全策略触发，重试仍会拒）、**输入本身有歧义**（重试只是换个方式猜）、**上游限流/配额耗尽**。
+- 可重试的情况：**偶发格式错**（部分模型/部分场景）、**截断**（max_tokens 撞顶，可加长或缩短输出）、**内容抽取失败**（原文确实没这个字段 → 这时该走"缺失值"路径，不是重试）。
+- 正确姿势：**重试要换信息**（把校验错误回灌进 prompt，或改用更严格的约束），而不是原样重发；并且**重试预算要挂在业务维度上**（每用户/每任务的总次数与总耗时上限），不是单次调用上。
+- 一句话：**Schema 解决"这次输出长什么样"，重试解决"这次没成怎么办"，两者都要有，但都不能无限。**
+
+**Q5：怎么证明「JSON 稳定输出」这条链路真的稳？**
+
+要点：**建立按失败类别分桶的评测，而不是只看一个成功率。**
+- 按原文已经提出的**失败类别**分桶统计：**语法错 / 字段缺失 / 类型错 / 业务校验失败 / 响应截断 / 模型拒答**——每桶单独看数量与占比。
+- 建**回归集**：几十条真实输入（含中英文混写、数字口语化如"十八岁"、缺失字段、多值冲突）+ 期望的契约行为，跑 CI 回归。
+- 看**两个比率**而不是一个：① **首过率**（第一次就通过校验的比例，决定成本）；② **最终收敛率**（重试后通过的比例，决定体验）。
+- 加一个**成本指标**：平均调用次数 × 平均 token 数 = 单条记录的真实成本——这往往比准确率更能说明链路是否健康。
+- 归因纪律：一旦发现「类型错」占比升高，**先查是不是 Schema 本身有歧义**（比如 `age` 到底允许 `integer` 还是 `string`），再怀疑模型。
+
+---
+
+## ⚠️ 常见误区
+
+（原文「四、常见误区」已列 5 条，以下 4 条是其**未覆盖的补充视角**）
+
+- **把「符合 Schema」当成「可以入库」。** Schema 管形状，不管值；"年龄 18"格式完美也可能是模型编的。
+- **以为 JSON Mode 和 Schema 约束是"新旧版本"关系。** 它们是**两种能力**——前者只保证可解析，后者保证符合 Schema；选错就是白白承担校验成本。
+- **忽略拒答（refusal）分支。** 模型因安全策略拒绝时，Structured Outputs 会返回 `refusal` 字段而不是硬凑合规 JSON；不显式处理它，重试逻辑会把它误判成"格式没对齐"然后无限重试。
+- **把 Schema 写成 JSON Schema 全集再祈祷厂商兼容。** 跨厂商场景要按**最小可用交集**裁剪，并把裁剪清单写进文档，否则换厂商那天就是一次线上事故。
+
+---
+
+## 📚 来源与边界
+
+**A 规范 / 官方文档硬性要求**
+
+- [JSON Schema — Specification](https://json-schema.org/specification) —— **规范官方站**：确定现行版本为 **2020-12**（前版 2019-09），规范拆为 **Core / Validation** 两份，并按词汇（Core、Applicator、Validation、Unevaluated、Format、Metadata、Content、Default）组织；这是本文"Schema 按 2020-12 起草"的依据，也说明"JSON Schema"本身是一套分层的关键词集合，而非单体标准。
+- [JSON Schema Draft 2020-12 — Validation Vocabulary](https://json-schema.org/draft/2020-12/json-schema-validation) —— **规范原文**：给出校验词汇的正式定义，说明默认元 schema URI 为 `https://json-schema.org/draft/2020-12/schema`。
+
+**B 官方厂商 / 项目文档**
+
+- [OpenAI Cookbook — Introduction to Structured Outputs](https://cookbook.openai.com/examples/structured_outputs_intro) —— **官方 Cookbook**：明确 Structured Outputs 通过 `strict: true` 启用、**保证模型输出严格遵循所给 JSON Schema**；同时给出 **refusal 是独立返回分支**的用法，是本文"形状合法 ≠ 意图被满足""必须处理拒答分支"的直接依据。
+- [Anthropic Claude Platform Docs — Structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) —— **厂商官方文档**：把能力拆成 **JSON outputs（`output_config.format`）** 与 **Strict tool use（`strict: true`，保证**工具名与入参**符合 Schema）** 两个可独立或组合使用的开关；明确其机制是 **constrained decoding**，收益是「Always valid / Type safe / Reliable」，并提示 JSON Schema 存在**限制**（`limitations`）——用于支撑"厂商支持的是标准子集"这一结论。
+- [Anthropic Claude Platform Docs — Strict tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use) —— **厂商官方文档**：给出 `strict: true` 与 `input_schema` 的完整写法，说明其保证范围是工具名与工具入参的 Schema 校验。
+
+**C 工程共识**
+
+- 「失败要按类别分桶、先换信息再重试、重试预算挂在业务维度而非单次调用」——**工程共识**，无规范背书，属常见做法，落地时按自身成本结构调参。
+- 「用 `*int` / 可空类型表达『缺失』，而不是用哨兵值（如 0 或空字符串）」——**Go 侧工程惯例**，非语言规范要求。
+
+**D 本库归纳**
+
+- 本文「四层防线」的分工表、失败类别清单（语法错 / 字段缺失 / 类型错 / 业务校验失败 / 响应截断 / 模型拒答）、以及**首过率与最终收敛率两个指标**的说法，均为**本库归纳**，不是任何厂商文档的原话或规范条款。
+
+---
+
+## ⚠️ 时效更新（2026-11）
+
+- **厂商参数名要按当期文档核对。** OpenAI 侧是 `response_format: {"type": "json_schema", ...}` + `strict: true`；Anthropic 侧当前文档把 schema 放在请求体的 **`output_config.format`**（`type: "json_schema"`），而 SDK 便捷方法 `client.messages.parse()` 的入参名叫 **`output_format`**（传 Pydantic 模型即可，SDK 会转成模型 schema、发到 `output_config.format`、并把结果校验后放进 `parsed_output`）。**这两个名字不是一回事，抄错就是参数错误**；Anthropic 多语言版文档亦注明 `output_format` 参数经历过迁移。换厂商或升级 SDK 时请以当期官方文档为准。
+- **Structured Outputs 的边界在扩大，但"只管形状"这条没变。** Anthropic 文档中 Structured Outputs 的能力已被拆成两个独立开关（JSON outputs 与 Strict tool use），可单独也可组合使用；这意味着**"要 JSON"和"要工具入参严格校验"现在是两个可以分开采购的能力**，不必再一起开启。
+- **JSON Schema 版本本身也值得核对。** 现行是 2020-12，但厂商 SDK 常用的 schema 生成器（如 Pydantic / zod 的 JSON Schema 导出）可能默认输出更早或更晚的 dialect 标识；若你把 schema 直接透传给模型，记得确认 `$schema` 字段不会被当成模型需要遵循的约束而引发意外。
+- **原文未涉及、但会改变结论的一个变量：模型侧的拒答路径是独立分支。** 这条在 OpenAI Cookbook 与 Anthropic 文档中都已成文，原稿「四、常见误区」只提到"失败就一直重试"，没区分「拒答」与「格式错」——**这两类的重试策略必须相反**（拒答不重试，格式错才重试）。

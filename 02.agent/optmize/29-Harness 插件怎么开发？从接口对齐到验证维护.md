@@ -76,13 +76,151 @@ flowchart TB
 
 ---
 
+## 🔍 深度追问
+
+**Q1：插件到底是怎么被宿主"发现"的？搞不清这个，"安装成功但不可用"就没法修。**
+
+要点：**官方有明确的发现与清单两套机制，二者可以只用一个。**
+- **清单式（manifest）**：在插件根目录放 `.claude-plugin/plugin.json`。官方原文明确：**清单是可选的（optional）**——省略它时，Claude Code 会在**默认位置自动发现组件**，并**从目录名推导插件名**；只有在需要提供元数据或自定义组件路径时才需要写清单。
+- **约定式（convention）**：不写清单，直接把组件放在默认目录。默认位置包括：技能在 `skills/` 或 `commands/` 目录（也可在插件根目录放单个 `SKILL.md`）、hooks 在 `hooks/hooks.json`、MCP 服务器在 `.mcp.json`、LSP 在 `.lsp.json`、monitors 在 `monitors/monitors.json`。
+- **关键认知**：**"安装"只是把目录放到宿主能扫到的位置，"加载"是宿主的发现流程，"可用"是组件在真实会话里被触发。** 这三件事在 UI 上可能只呈现一个绿勾。排查时必须**分三层查**：文件到位了吗 → 宿主日志里有加载记录吗 → 实际会话里能触发吗。
+- **面试可用的判据**：问一句"**你的插件靠清单还是靠约定被发现？如果宿主改了默认目录会怎样？**"——答不上约定式回退，说明没读过宿主文档。
+
+**Q2：写清单时哪些字段是必须的，哪些是"写了会被忽略"的？**
+
+要点：**清单字段分三档，且有明确的"未识别字段"处理规则。**
+- **元信息**：`name`（插件名）、`displayName`、`version`、`description`、`author`（`name`/`email`/`url`）、`homepage`、`repository`。
+- **组件路径字段**：显式指向 `skills`、`agents`、`hooks`、`mcpServers`、`lspServers`、`monitors` 等组件所在路径——**这正是"清单相对于约定式唯一的增量价值"**。
+- **未识别字段**：官方文档专门有一节讲这个。**插件清单里的未知字段不会让插件加载失败**，但也**不会被解释**——所以拼错字段名（比如把 `display_name` 写成 `displayName` 之外的变体）会静默失效，**这正是"页面显示安装成功但功能不对"的经典来源**。
+- **实验性组件**：`monitors` 与 `themes` 在官方文档里被明确标注为 **experimental component**；`monitors` 需要 **Claude Code v2.1.105 或更高**版本，且**只在交互式 CLI 会话中运行**，在 Monitor 工具不可用的宿主上会被跳过。
+- **工程建议**：**把插件的"能力清单"写成可执行的冒烟测试**，而不是靠人肉核对 JSON 字段。
+
+**Q3：插件里怎么挂"拦截"能力？和 MCP 工具是什么关系？**
+
+要点：**两者是不同层级的组件：hooks 管生命周期，agents 管身份，MCP 管外部工具。**
+- **Hooks**：`hooks/hooks.json` 或内联在 `plugin.json` 里，格式是"事件匹配器 + 动作"。事件覆盖很全：`PreToolUse`（工具执行前，**可阻断**）、`PostToolUse`（成功后）、`PostToolUseFailure`（失败后）、`PermissionRequest`、`PermissionDenied`（自动模式分类器拒绝时，**返回 `{retry: true}` 可让模型重试**）、`SubagentStart/Stop`、`PreCompact/PostCompact`、`SessionStart/SessionEnd`、`CwdChanged`、`FileChanged`、`InstructionsLoaded`、`WorktreeCreate/Remove` 等。
+- **Hook 的五种类型**：`command`（执行 shell）、`http`（POST 事件 JSON 到某个 URL）、`mcp_tool`（调用已配置 MCP 服务器上的工具）、`prompt`（用 LLM 评估一个提示词，支持 `$ARGUMENTS` 占位符）、`agent`（跑一个带工具的 agentic verifier 做复杂校验）。**最后两种（`prompt` / `agent`）是"用模型做校验"的新能力，也是最容易被滥用的——每个 hook 调用都会花钱。**
+- **MCP 服务器**：插件可以捆绑 `.mcp.json`，MCP 服务器在插件启用时**自动启动**，其能力作为**标准 MCP 工具**出现在 Claude 的工具箱里，与内置工具无缝集成，且**可与用户自己的 MCP 服务器独立配置**。配置里用 `${CLAUDE_PLUGIN_ROOT}` 指向插件自身目录。
+- **一个重要的安全约束**：官方明确说明——**出于安全原因，插件提供的 agent 不支持 `hooks`、`mcpServers` 和 `permissionMode`**。这意味着**你不能通过插件下发一个"能随意装 hooks、能改权限模式"的 agent**。这是插件边界设计的一个硬事实，值得在面试里讲出来。
+- **一句话**：**hooks 管"什么时候做什么"，MCP 管"能调用什么外部能力"，agents 管"以什么身份做"**——三者不可互相替代。
+
+**Q4：怎么让插件在不同环境（本地开发、CI、新用户机器）都真的可用？**
+
+要点：**验证矩阵要覆盖"宿主版本 × 安装作用域 × 权限 × 冷启动"四个维度。**
+- **安装作用域（scope）**是官方的一等概念，共四种：`user`（`~/.claude/settings.json`，个人跨项目，默认）、`project`（`.claude/settings.json`，随版本控制共享给团队）、`local`（`.claude/settings.local.json`，项目专属且 gitignore）、`managed`（托管设置，只读、仅可更新）。**插件与其它 Claude Code 配置共用同一套作用域机制。**
+- **LSP 组件有个特别容易踩的坑**：官方写得很直白——**"你必须单独安装 language server 二进制"**。LSP 插件只配置 Claude Code **如何连接**语言服务器，**不包含服务器本身**。如果 `/plugin` 的 Errors 标签页出现 `Executable not found in $PATH`，那就是语言服务器没装。**"插件安装成功"和"插件的依赖已就位"是两件事。**
+- **Monitors 的运行时约束**：只在交互式 CLI 会话中运行、**以与 hooks 相同的信任级别在沙箱外运行**；而且**会话中途禁用插件不会停止已在运行的 monitor**，它们要到会话结束才停。这直接影响 CI 场景——**不能假设 monitor 会在你禁用插件后立刻消失**。
+- **验证矩阵的最小形态**：至少跑「最新宿主版本 × 最低支持版本」×「user / project 两种作用域」×「全新会话冷启动」，每格至少一次真实触发。
+- **面试可用的判据**：**"你们的插件测试里，有一格是'全新机器 + 最小作用域 + 冷启动'吗？"**——这一格往往就是线上工单的来源。
+
+**Q5：宿主升级后，插件的兼容性怎么保证？**
+
+要点：**把"宿主版本"当作显式的兼容契约，而不是"最近应该也能用"。**
+- **要监控的变更面**至少有四类：**接口/清单 schema 变更**（字段增删、语义变化）、**权限模型变更**（插件提供的 agent 不支持 `hooks`/`mcpServers`/`permissionMode` 这类约束本身可能调整）、**加载生命周期变更**（SessionStart/Resume、reload 时机）、**实验性组件的状态变化**（`monitors`/`themes` 仍是 experimental，随时可能改）。
+- **官方自己给出的兼容性事实**：Monitors 需要 **v2.1.105+**；Agent 的 frontmatter 支持字段是明确列举的（`name`、`description`、`model`、`effort`、`maxTurns`、`tools`、`disallowedTools`、`skills`、`memory`、`background`、`isolation`），且 **`isolation` 的唯一合法值是 `"worktree"`**。
+- **维护策略**：① 把"宿主版本"写进插件的**发布说明与兼容矩阵**；② 为关键路径建**宿主升级触发的回归套件**；③ 对实验性组件**做降级兜底**（检测不到就不启用，而不是抛错）；④ **不要把未识别字段当成可扩展点**——官方明确说未知字段会被忽略。
+- **版本管理的现实**：插件有**独立的版本号**（清单里的 `version`）和**独立的分发渠道**（市场/marketplace），它与宿主版本是**两条独立的版本轴**。**不要假设"宿主升级了插件就自动兼容"。**
+- **一句话**：**兼容性的本质是"在宿主版本的某个区间内，我的组件清单仍被正确解析且语义未变"**，所以你需要显式的区间声明和区间内的回归。
+
+---
+
+## ⚠️ 常见误区
+
+**误区一：「安装成功 = 插件可用。」**
+这是本主题的起点错误，也是原稿要解决的核心问题。**安装、加载、可用是三层**：安装只是文件落位，加载是宿主发现并解析，可用是组件在真实会话里被触发并产生正确效果。UI 的绿勾通常只覆盖第一层。**唯一可信的验收是"在真实会话里完成一次最小功能"**——这正是原文强调的：「后端或宿主可能仍然失败」。
+
+**误区二：「有现成的官方示例，照着写就行。」**
+官方示例解决的是**接口形状**，解决不了**语义与边界**。以清单为例，官方明确**未识别字段不会被解释**——照抄示例时把字段名拼错，插件依然"安装成功"，但功能静默失效。官方示例也不会告诉你**插件提供的 agent 不支持 hooks / mcpServers / permissionMode** 这类硬边界，也不会提醒你 **LSP 二进制要单独安装**、**monitors 需要 v2.1.105+ 且只在交互式会话运行**。**这些约束只能从"当前版本的参考文档"里读出来。**
+
+**误区三：「在本地热重载通过，就等于新用户环境通过。」**
+差得很远。本地开发通常享受着**已装好依赖、已配置权限、已有缓存、宿主版本最新**这四项便利。真实环境里：依赖可能缺失（**LSP 二进制不在 PATH**）、权限可能不足（**action log 权限、monitor 权限缺失会让流程在提交阶段失败**）、**作用域**可能不同（`project` vs `user` vs `managed`）、宿主版本可能更老。原文说的「本地热重载通过不等于新用户环境通过」，对应的工程动作就是**建兼容矩阵**，而不是多跑几次本地测试。
+
+**误区四：「把所有故障都归为自身逻辑错误，重装一下就好。」**
+原文已经点出**三类故障**：自身逻辑错误、插件冲突（多个插件争用名称、路由或资源）、宿主版本变化。**这三类的排查成本完全不同**：自身逻辑看日志与复现步骤；插件冲突要查**名称、路由、资源占用**；宿主版本变更要回到**版本文档做 diff**。用"重装"作为通用手段，等于放弃了分类——**而分类恰恰是排查效率的来源**。
+
+**误区五：「Hooks 是免费的拦截器，多加几个更安全。」**
+Hooks 有真实成本与真实风险面。首先**每种 hook 类型都可能触发模型调用**（`prompt` 用 LLM 评估、`agent` 跑 agentic verifier），**这意味着额外的延迟和费用**，而且它们跑在**模型决策与工具执行的关键路径上**——一个写得慢或写得错的 hook 会拖垮整个回合。其次 hook 在**沙箱外**以与宿主相同的信任级别运行（monitor 明确如此），命令型 hook 的输入拼接与退出码处理是**典型的注入面**。正确做法是：**hook 只做"廉价、确定、可快速失败"的检查**（格式校验、路径白名单、幂等键检查），**把需要判断力的事情留给模型或专门的 verifier agent**。
+
+---
+
 ## 五、落地 Checklist
+
+## ✅ Checklist
+
+### 立即可做（5 分钟内）
+
+- [ ] 打开目标宿主的**当前版本插件参考文档**，确认插件入口/发现机制、组件类型、清单字段。
+- [ ] 检查你写的清单里有没有**未识别字段**（拼错的键名）——它们会被静默忽略。
+- [ ] 区分**安装 / 加载 / 可用**三层，确认你的验收落在第三层。
+
+### 本周实践
 
 - [ ] 实现前核对目标宿主版本和官方插件接口。
 - [ ] 安装后用宿主实际加载与调用验证结果。
 - [ ] 权限申请、失败提示与卸载流程可测试。
 - [ ] 宿主升级后能跑一组兼容性回归。
+- [ ] 用**官方组件目录规范**放置 skill / agent / hook / MCP / LSP，并在清单里显式声明非默认路径。
+- [ ] 为每个 hook 事件写出**触发时机、输入、期望输出与失败行为**；`PreToolUse` 这类可阻断事件要专门测"阻断后模型如何响应"。
+- [ ] 对**有副作用的 hook**（写文件、跑部署、调外部 API）加**幂等键 + dry-run 开关 + 明确超时**，并测"hook 失败时整体行为是否可控"。
+- [ ] 在**全新环境 + 最小作用域**下做一次冷启动验证，不依赖本地既有状态。
+- [ ] 记录**宿主兼容区间**（最低支持版本 ~ 实测版本）与已知的实验性组件降级行为，写进发布说明。
+
+### 进阶挑战
+
+- [ ] 建立**兼容矩阵自动化**：宿主版本 × 安装作用域 × 权限配置 × 冷启动，每个格子跑一次真实触发的冒烟测试。
+- [ ] 把**清单 schema 校验**做成 CI 步骤（对照官方 schema 校验字段名与取值），避免"字段拼错但安装成功"。
+- [ ] 设计**能力分级与降级**：实验性组件（monitors / themes）缺失时静默降级而不是报错；核心能力不可用时给出明确的用户可读提示。
+- [ ] 为插件写**故障自诊断**：加载失败时输出"版本 / 作用域 / 依赖缺失 / 权限不足"四类可能，而不是一句"安装失败"——把排查成本从用户侧移回开发侧。
+- [ ] 引入**宿主升级哨兵**：定期拉取目标宿主的参考文档 diff，检测 schema 与生命周期变更，主动触发回归而不是等线上工单。
+
+---
+
+## 📚 来源与边界
+
+### 原始来源（原稿保留）
+
+- 对应[原始材料](../origanl/29-Harness 插件怎么开发？从接口对齐到验证维护.md) —— 本文的论点骨架来自原稿；原文主张**保留不动**。
+- 原稿「插件的完成标准是宿主真实可用」「三类常见故障：自身逻辑 / 插件冲突 / 宿主版本变化」两个判断，本次富化把它们**锚定到 Claude Code 官方插件参考文档的具体条款**上（发现机制、清单 schema、组件目录、作用域、版本要求、安全边界）。
+
+### 一手权威源（本次富化补充，均为实际访问）
+
+**核心 6 条**
+
+1. [Claude Code：Plugins reference（官方参考手册）](https://code.claude.com/docs/en/plugins-reference) —— **厂商官方文档（本主题最核心的一手源）**：支撑「插件组件包含 **skills / agents / hooks / MCP servers / LSP servers / monitors**」「**`.claude-plugin/plugin.json` 清单是可选的**；省略时 Claude Code 在默认位置自动发现组件并**从目录名推导插件名**」「各组件的默认位置：`skills/` 或 `commands/`、`hooks/hooks.json`、`.mcp.json`、`.lsp.json`、`monitors/monitors.json`」「**未识别字段不会被解释**」「**四种安装作用域** user/project/local/managed 及其对应设置文件」「**插件 agent 支持的 frontmatter 字段清单**及 `isolation` 唯一合法值 `"worktree"`」「**出于安全原因，插件 agent 不支持 `hooks`、`mcpServers`、`permissionMode`**」「hooks 的事件列表与五种 hook 类型」「monitors 需要 **v2.1.105+**、仅交互式 CLI 会话运行、沙箱外以 hooks 相同信任级别运行、**会话中途禁用插件不会停止已运行的 monitor**」「**LSP 二进制必须单独安装**」。
+2. [Claude Code：Install and manage plugins（安装与市场）](https://code.claude.com/docs/en/discover-plugins) —— **厂商官方文档**：支撑「`/plugin` 的 **Marketplaces 标签页**列出已注册的市场及其来源，可浏览插件、**更新 listing**、开关**自动更新**、移除」「安装示例为从 Anthropic 官方市场安装 `commit-commands`」——支撑"安装来源"与"自动更新"这两个原稿提到的接口维度。
+3. [Claude Code：Anthropic's marketplaces（官方与社区市场）](https://code.claude.com/docs/en/plugins/anthropic-marketplaces) —— **厂商官方文档**：支撑「默认自动添加官方市场 `claude-plugins-official`」「**官方与社区市场可区分**（官方市场名 vs 社区市场名）」「官方市场里大部分插件**来自合作伙伴和其他作者，而非 Anthropic 本身**」——这是"插件来源可信度"分级讨论的依据。
+4. [Claude Code：Create custom subagents（子 Agent 定义）](https://code.claude.com/docs/en/sub-agents) —— **厂商官方文档**：支撑「**subagent 获得该 system prompt 加上基本环境信息（如工作目录），但不获得 Claude Code 的系统提示词**」「`isolation: worktree` 使其 Bash / PowerShell 命令在**自己的 worktree 内**执行；若工作目录被解析到主检出目录（例如运行期间 worktree 目录被删除），**该命令会失败并报错**」——这既是子 Agent 契约的具体形态，也是一个真实的失败模式。
+5. [Claude Code：Run parallel sessions with worktrees（并行与隔离）](https://code.claude.com/docs/en/worktrees) —— **厂商官方文档**：支撑「`claude --worktree` 启动隔离会话」「**子 Agent 可以各自在自己的 worktree 中运行，避免并行编辑冲突**」，以及"哪些工具调用在隔离期间被阻断"的说明——支撑"隔离"作为插件能力的实际边界。
+6. [Anthropic：Agent harness design — 3 patterns（2026-04-02）](https://claude.com/resources/articles/harnessing-claudes-intelligence) —— **厂商官方工程文章**：支撑「harness = 模型周围的**循环、工具、上下文管理与护栏**」「**harness 编码的是关于『模型自己做不到什么』的假设，而这些假设会随模型变强而过时**」「**把通用动作提升为专用工具**可给 harness 一个**带类型化参数的动作级钩子**，用于拦截、审批、渲染或审计」「**可逆性是很好的判据**：难以撤销的动作应由用户确认把关」——这是"插件该提供什么能力"的设计判据来源。
+
+**补充来源（正文中已就地引用）**
+
+- [Claude Code：Hooks reference](https://code.claude.com/docs/en/hooks) —— 厂商官方文档：支撑 hook 的完整生命周期事件与配置形态（插件 hooks 与用户自定义 hooks **响应同一套生命周期事件**）。
+- [Claude Code：Commands / Skills 文档](https://code.claude.com/docs/en/skills) —— 厂商官方文档：支撑 Skill 的目录结构与 frontmatter 约定（详见 [30｜Skill 怎么复用](./30-Skill 怎么复用？目录结构与渐进加载讲清楚.md)）。
+- [Claude Code：Tools reference](https://code.claude.com/docs/en/tools-reference) —— 厂商官方文档：支撑内置工具与 Monitor 工具的能力与可用性约束（monitors 与 Monitor 工具共用机制与可用性限制）。
+- [OWASP Top 10 for Agentic Applications 2026](https://genai.owasp.org/top-10-for-agentic-applications-2026/) —— 社区共识框架（非强制规范）：支撑「**ASI02 工具误用与利用**」防御清单中的 **Action-Level Authentication and Approval**、**执行沙箱与出网白名单**、**Just-in-Time 临时凭证**——为"hook / MCP / 插件提供的动作"设计审批闸门提供依据。
+- [Anthropic：Trustworthy agents in practice（2026-04-09）](https://www.anthropic.com/research/trustworthy-agents) —— 厂商官方研究：支撑「Agent 由**模型 / harness / 工具 / 环境**四层构成」——插件正是"工具与 harness 扩展"这一层，**其质量决定了上层能力的天花板**。
+
+### 结论的规范性质说明
+
+- **厂商官方文档中的硬性事实（可引用）**：Claude Code 插件的组件类型与默认目录、清单字段与"未识别字段被忽略"的行为、四种安装作用域、插件 agent 的 frontmatter 白名单与 `isolation: worktree` 限制、插件 agent 不支持 hooks/mcpServers/permissionMode、hook 事件与五种类型、monitors 的版本要求与运行时约束、LSP 二进制需单独安装。这些**只适用于 Claude Code 当前版本**，属于产品事实而非行业标准。
+- **社区共识框架（非强制规范）**：OWASP Agentic Top 10 是自愿采用的框架，**不构成合规要求**；其 ASI02 条目可直接引用为最佳实践。
+- **厂商通用工程原则（可引用）**：Anthropic harness 文章中的"harness 编码会过时的假设""通用动作 → 带类型化参数的可拦截专用工具""可逆性是审批判据"，属**通用工程原则**，不限于 Claude Code。
+- **本库作者的归纳（非任何来源原话）**：「安装 / 加载 / 可用三层分离」这一排查框架、「兼容矩阵 = 宿主版本 × 作用域 × 权限 × 冷启动」的矩阵设计、「hook 只做廉价确定性检查、把判断力留给模型或 verifier agent」的成本意识，以及"插件提供的是**能力契约**而不是功能代码"的定位，均为基于上述来源的工程化整理，**不是官方文档的原话**。
+- **不确定项 / 引用注意**：
+  - **本文以 Claude Code 为具体宿主举例**。原稿已明确声明「**不同宿主平台的插件协议不同，具体实现应以目标平台当前版本文档为准**」——**移植到别的宿主时，发现机制、清单字段、事件模型、权限模型都要重新核对，不能照搬 Claude Code 的结论**。
+  - **`monitors` 与 `themes` 官方标注为 experimental**：字段与行为**可能在小版本间变化**，落地时不要把它们当作稳定接口。
+  - **hooks 事件列表会持续增长**（官方文档已列出 25+ 事件）：依赖某个具体事件的插件，应在升级时**显式回归该事件**，而不是假设稳定。
+  - **「未识别字段被忽略」这一行为意味着拼错字段不会有任何报错**：这是"静默失败"的主要来源，也因此**CI 里的 schema 校验比人工核对更可靠**。
+  - **本文给出的四类故障分类沿用原稿**，但**具体的冲突检测手段（名称/路由/资源占用）属于本库的工程化建议**，官方文档未给出一份标准排查清单。
+
+---
 
 ## 六、总结（一句话带走）
 
+## 💡 一句话带走
+
 > **先让最小插件在真实宿主中跑通，再扩展页面和功能。**
+
+
+> ⚠️ **时效更新（2026-11）**：插件清单字段、hooks 事件列表、权限与发现机制随宿主平台版本变化，部分字段仍为 experimental；落地前请核对目标宿主当期官方文档，并对依赖事件与字段做升级回归。

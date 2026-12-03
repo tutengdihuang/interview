@@ -27,6 +27,25 @@
 
 > **停止要传到执行层，再用真实状态证明已经停下。**
 
+## 🗺️ 知识地图
+
+停止按钮 → 取消信号 → 执行层停止 → 资源与状态收尾 → 新消息语义 → 如实反馈
+
+一句话串起来：**信号只负责喊停，进程组负责收干净，会话记录负责留证据，新消息语义负责不跑偏。**
+
+## 🔑 关键概念速查表
+
+| 概念 | 大白话解释 | 生活比喻 | 一句话记忆 |
+| --- | --- | --- | --- |
+| 取消信号 | 一次请停的传话 | 前台叫号系统按停 | 只传话，不保证对方已停 |
+| 进程组 | 一家人一起被喊停 | 家委会发的停工通知 | 只杀父进程，家人还在干活 |
+| 进程树残留 | 杀掉壳、留下孙 | 辞掉经理，项目还在跑 | 端口被占的真正元凶 |
+| 优雅退出 | 先给机会收尾再强杀 | 先说下班了再关门 | 先 TERM 后 KILL |
+| 资源回收 | 端口句柄临时文件归位 | 下班要交钥匙和工位 | 端口还占着就是任务没停 |
+| 工具调用占位 | 给没跑完的调用留个坑 | 施工围挡先立着 | 历史不能留半截记录 |
+| 结果未知 | 不知道对方做没做 | 电话打通但没人接 | 不是失败也不能算成功 |
+| 新消息语义 | 这句话是停改还是加 | 等等、改成、另外 | 同一句话三种含义 |
+
 ---
 
 ## 一、一个真实的“停不下来”场景
@@ -81,6 +100,200 @@ flowchart TB
 - [ ] 已完成的文件写入和外部动作有可核查记录。
 - [ ] 用户看到的是“停止中”或最终状态，而非虚假的即时成功。
 
+## 四点五、把取消真正落到代码里
+下面三段分别对应「信号传播」「进程停止」「会话收尾」三个最容易漏的环节，是可以直接照抄的最小实现。
+
+### 1. 信号传播：`context.Context` 逐层派生，而不是全局标志
+
+Go 里最常见的错误是用一个全局 `isStop` 布尔量。它无法区分并发任务，也无法打断已经阻塞在网络 IO 里的调用。正确做法是**派生**取消上下文：父任务被取消时，所有子任务自动收到取消信号；反过来，取消子任务不会误伤父任务和其他兄弟任务。
+
+```go
+// 父任务：可被外部取消
+ctx, cancel := context.WithCancel(parentCtx)
+defer cancel()
+
+// 子任务：从父任务派生，取消自动向下传播
+childCtx, cancelChild := context.WithCancel(ctx)
+defer cancelChild()
+
+go runTool(childCtx, toolID) // 工具必须把 ctx 传到真正阻塞的那一次调用
+```
+
+工具内部要做的只有一件事：**把 `ctx` 一路传到会阻塞的地方**。`http.NewRequestWithContext`、数据库驱动的 `QueryContext`、`exec.CommandContext` 都接受 ctx。工具如果自己吞掉了 ctx（比如另起 goroutine 且不传 ctx），取消就断在这一层。
+
+### 2. 进程停止：杀进程组，而不是杀父进程
+
+这是「页面停了但端口还被占」的根因。`exec.CommandContext` 的默认行为是：ctx 取消时对**直接子进程**调用 `Process.Kill()`。但 `npm run dev` → `sh -c` → `node` → 真正的服务器进程，父进程被杀后，孙进程会被**孤儿化并继续运行**，继续占着 3000 端口。Go 官方文档对此有明确说明：`CommandContext` 会设置 `Cmd.Cancel` 调用 `Process.Kill`，并把 `WaitDelay` 留空，调用方可以自行改写这段取消行为。
+
+正确做法是自己接管 `Cancel`，把整组进程一起停掉：
+
+```go
+cmd := exec.CommandContext(ctx, "npm", "run", "dev")
+// 让子进程自成进程组，避免和 Agent 主进程同组
+cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+// 接管取消逻辑：先礼后兵
+cmd.Cancel = func() error {
+    if cmd.Process == nil {
+        return nil
+    }
+    // 负 PID = 整个进程组
+    _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+    return nil
+}
+// WaitDelay 兜底：TERM 之后子进程还不退出，就强制 KILL 并回收管道
+cmd.WaitDelay = 5 * time.Second
+```
+
+三个要点：
+
+- **`Setpgid: true` 是前提**。不设它，进程组 ID 等于 Agent 主进程的组 ID，杀组等于自杀。
+- **先 SIGTERM 再 SIGKILL**。SIGTERM 给程序机会释放端口、写完临时文件；`WaitDelay` 到期后 Go 才升级为强杀，并把 `ErrWaitDelay` 作为 `Wait` 的返回原因报出来。
+- **`WaitDelay` 兜住管道**。即使进程退了，只要它的子进程还持有 stdout/stderr 管道，`Wait` 仍会一直阻塞——这正是「进程已杀，`Wait` 不返回」的经典坑。
+
+### 3. 会话收尾：给没跑完的工具调用留占位
+
+工具调用一旦发出，就不能从历史里悄悄消失，否则下一轮模型看到的是一段残缺历史，会误判「工具成功了」或「工具没跑过」。正确做法是给未完成的调用补一个明确状态的占位记录。
+
+| 真实情况 | 会话里该记什么 |
+| --- | --- |
+| 取消信号在调用发出**前**到达 | 不产生调用记录，或记为 `not_started` |
+| 调用已发出、被中途取消 | 记为 `cancelled`，并附上取消原因 |
+| 调用已发出、结果未知（网络断了） | 记为 `unknown_result`，**不能记为失败** |
+| 调用已发出、已成功 | 记为真实返回结果 |
+
+`unknown_result` 这一栏最容易被漏掉，也是最容易造成重复执行的地方：模型看到「工具失败」会重试，看到「工具成功」会继续推进，只有「结果未知」才能正确触发「先查询真实状态，再决定」。
+
+## 五、协议层与 SDK 怎么落地取消
+
+不同协议和 SDK 的取消语义差异很大，这是面试里最容易拉开差距的部分。
+
+### MCP 2026-07-28：取消是「按传输层区分」的
+
+新版规范把取消的语义收紧成了**按传输层区分**，这一点非常关键：
+
+| 传输方式 | 取消信号 | 备注 |
+| --- | --- | --- |
+| Streamable HTTP | **关闭 SSE 响应流本身就是取消信号** | 不需要、也不期望再发 `notifications/cancelled` |
+| stdio | 客户端 **MUST** 发 `notifications/cancelled` 通知 | 引用对应的 request ID |
+
+另外两条规范级约束：
+
+- 取消通知**只能引用客户端自己发出、且仍被认为在进行中的请求**；服务端发 `notifications/cancelled` 只用于拆除 `subscriptions/listen` 订阅流。
+- **实现 SHOULD 为所有发出的请求设置超时**，超时后按上述方式取消并停止等待。收到进度通知时 MAY 重置超时时钟，但 **SHOULD 始终强制一个最大超时**，以防对端行为异常。
+
+由于网络延迟，取消通知可能在请求已完成后才到达。双方 MUST 优雅处理这类竞态：客户端 SHOULD 忽略取消后姗姗来迟的响应，服务端 MAY 忽略对未知请求、已完成请求的取消通知。
+
+### MCP Tasks 扩展：官方承认「取消了但没停」
+
+MCP Tasks 扩展对取消的表述更直白：`tasks/cancel` 是**协作式**的，服务器「确认取消意图，但**没有义务**停止工作」。任务状态 `cancelled` 的官方定义就是「已被取消（**不保证被遵守**）」。这是协议层对「取消中」中间态存在的直接背书。
+
+### Anthropic / OpenAI SDK：流中断 ≠ 工具停止
+
+- Anthropic 的 TypeScript SDK 中，`BetaToolRunner` 通过 `AbortSignal` 取消，信号同时传给 API 调用和工具的 `run` 方法。但**已经启动的工具会一直跑完**，即使回复被截断——这正是本篇「四个环节」里第 3 环节（会话收尾）必须存在的原因。
+- OpenAI Agents SDK 的 `Runner.run` 系列接受 `signal: AbortSignal` 用于取消；后台模式下用 `POST /v1/responses/{id}/cancel` 取消，且**重复取消是幂等的**，后续调用返回最终响应对象。
+- Claude Agent SDK 的 `interrupt()` 发送停止信号，但**不会清空消息缓冲**：被中断任务已经产生的消息（包括它的 `ResultMessage`）仍留在流里，必须先用 `receive_response()` 把它们 drain 掉，再发新指令。终态用 `terminal_reason` 标识，被中断的轮次是 `aborted_streaming` 或 `aborted_tools`。
+
+### Temporal：Activity 必须心跳才能收到取消
+
+Temporal 的口径最值得单独记住：**一个不 Heartbeat 的 Activity 收不到取消请求**，它会一路跑到完成、失败或超时；Heartbeat 节流还可能让取消延迟送达。所以长任务要在心跳里检查取消标志，并把进度作为心跳详情保存，这样 Worker 重启后还能从检查点续跑。
+
+## 六、⚠️ 时效更新（2026-11）
+
+原文的四个环节结论（信号传播、执行停止、状态收尾、新消息语义）**依然成立**，2026 版规范没有推翻它们，反而在协议层确认了「取消是协作式的」。但有三处版本变化直接影响落地：
+
+1. **MCP 2026-07-28 取消了协议级会话。** `initialize` 握手与 `Mcp-Session-Id` 头被移除，协议核心变为无状态。**对取消的直接影响是：取消状态不能再寄存在会话内存里**，必须落到自己的持久层，并用显式句柄把「取消中」关联回正在跑的任务。
+
+2. **取消的传输语义收窄了。** 旧版（2025-06-18）是「双方都可以发取消通知」；2026-07-28 收窄为**客户端 SHOULD 取消自己发出的请求**，服务端发 `notifications/cancelled` 只用于拆除订阅流。Streamable HTTP 下**关闭响应流即取消**。跨版本实现时，以实际协商到的协议版本为准。
+
+3. **断流不再可续传。** 2026-07-28 移除了 SSE 流的可恢复性与消息重放（`Last-Event-ID`、SSE event id）。响应流断掉后，客户端必须**用新的 request ID 重新发起**请求。对应到本篇第 3 环节：**会话里的「结果未知」占位要保留原始 request ID 与业务幂等键的映射**，否则重连后会变成两次不同的业务调用。
+
+另需注意：Tasks、MRTR、`subscriptions/listen` 等都属于 2026-07-28 修订的新行为，2025-11-25 及更早版本仍是旧语义。
+
+## 七、⚠️ 常见误区
+
+1. **“前端断了流，任务就停了。”** 断开 SSE 只切断了输出通道，模型请求、工具调用、子进程都可能继续跑。取消是一个必须**逐层传递并被确认**的协议动作，不是 UI 事件。
+2. **“杀掉命令的父进程就够了。”** `exec.CommandContext` 默认只 Kill 直接子进程。`npm run dev` 这类会派生孙进程的命令必须用 `Setpgid` + 负 PID 杀整个进程组，否则端口永远释放不掉。
+3. **“工具被取消就等于没发生。”** 取消是协作式的、可能在请求已经落库之后才生效。Anthropic SDK 明确写了「已经启动的工具会一直跑完」。必须核实外部真实状态，而不是替外部系统下结论。
+4. **“把未完成的工具调用从历史里删掉最干净。”** 删掉会造成历史残缺，模型会误判。更该做的是留下带明确状态的占位（`cancelled` / `unknown_result`），让下一轮知道「这里要先去查」。
+5. **“加个 `isStop` 全局变量就够了。”** 它区分不了并发任务，也打断不了已经阻塞的调用，还容易在任务结束后忘了复位——导致下一个任务一启动就自杀。
+
+## 八、深度追问
+
+1. **用户点停止后，`npm run dev` 的父 shell 被杀了，但 3000 端口还在占用。根因是什么？怎么修？**
+   根因是**只杀了直接子进程**。`CommandContext` 的默认 `Cancel` 调用 `Process.Kill`，只针对直接子进程；shell 被杀后它派生的 node 进程变成孤儿进程，继续持有监听 socket。修法三步：① `cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}` 让子进程自成进程组；② 接管 `cmd.Cancel`，用 `syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)` 停整组，先礼后兵；③ 设 `cmd.WaitDelay`，TERM 超时后强制 KILL，并回收仍被孙进程持有的管道，避免 `Wait` 永久阻塞。
+
+2. **「用户说：先别发邮件，把收件人改成张三。」这属于取消还是修改当前任务？系统该怎么区分？**
+   这是**修改当前目标**，不是取消。原文的第三环节要点在于区分三类新消息语义：说「停下」是取消；说「把预算改成 500 再继续」是修改当前目标（应保留已有进度，只改参数）；说「做完这个再写报告」是排队下一项任务（当前任务应正常跑完再接）。工程上不要靠关键词猜，而是让用户消息进入一个明确的分类步骤，并且**当前正在运行的工具调用先收拢结果、在安全边界再交给下一轮判断**——否则改收件人时邮件可能已经发出去了。
+
+3. **MCP 的 `notifications/cancelled` 和关闭 SSE 流是两种取消方式，什么时候各用哪个？**
+   看传输层。Streamable HTTP 下每个请求有独立的响应流，**关闭响应流本身就是取消信号**，服务端 MUST 把客户端断开视为该请求的取消，且 MUST NOT 再为该请求发消息——所以这条路径下**不需要也不期望** `notifications/cancelled`。stdio 没有可关闭的每请求流，客户端 **MUST** 发 `notifications/cancelled` 通知并引用 request ID。2026-07-28 还额外收窄了：服务端发 `notifications/cancelled` 只用于拆除 `subscriptions/listen` 订阅流，不得用于其他目的。
+
+4. **工具调用发出后网络断了，你怎么知道它到底执行了没有？**
+   你**不知道**，所以不能猜。正确处理是记为 `unknown_result` 而不是 `failed`，然后走「先查询真实状态」的分支——幂等键查询、查订单流水、查上游任务列表。区分三种情况的原因在于：模型看到「失败」会重试（可能造成重复副作用），看到「成功」会继续推进（可能基于错误前提），只有「结果未知」能正确触发核实。这也是为什么取消流程里「结果未知」必须是一个独立状态，而不是失败的一个子类。
+
+5. **为什么说 Temporal 里「Activity 必须 Heartbeat 才能收到取消」这条对长任务 Agent 特别重要？**
+   因为 Temporal 的取消是**协作式投递**：服务端把取消请求放进事件历史，SDK 排一个新的 Workflow Task，Activity 侧只有在**调用 Heartbeat 时**才有机会检查到取消标志并抛出 Cancelled Failure。不 Heartbeat 的 Activity 收不到取消，会一路跑到完成或超时；Heartbeat 节流还可能让取消延迟送达。工程含义有两层：① 长任务 Activity 必须周期性 Heartbeat 并在其中检查取消标志；② Heartbeat 详情要携带进度（如已处理条数、游标），这样 Worker 重启或取消后能从检查点续跑，而不是从头再来。Temporal 还区分了**取消（协作，代码能看到并做清理）**与**终止（强制，代码完全看不到，不跑任何清理）**——这正对应本篇「执行停止」与「状态收尾」两环节的分工。
+
+## 九、生产环境 Checklist
+
+### 立即可做（5 分钟内）
+
+- [ ] 把所有工具调用点过一遍：确认 `ctx` 一路传到了真正阻塞的那次调用。
+- [ ] 检查所有启动子进程的工具，确认是否设置了 `Setpgid` 并接管了 `cmd.Cancel`。
+- [ ] 在会话结构里给未完成的工具调用留出 `cancelled` / `unknown_result` 两种占位状态。
+- [ ] 前端停止按钮的文案区分「停止中」与最终状态，不要点完立刻显示「已停止」。
+
+### 本周实践
+
+- [ ] 造一个会派生孙进程的命令（`npm run dev` / `go run` / `make`），验证取消后端口确实释放；只杀父进程的情况一定要复现一遍。
+- [ ] 给 `exec.CommandContext` 补上 `WaitDelay`，并记录 `ErrWaitDelay` 到日志，确认管道能被回收。
+- [ ] 实现「结果未知」后的核实分支：每个写接口都要有配套的查询接口，并在会话里区分 `failed` 与 `unknown_result`。
+- [ ] 定义新消息的三分类规则（取消 / 改目标 / 排队后续），并明确「工具运行中收到新消息」的处理时机。
+- [ ] 演练四种取消时刻：调用前、调用中、调用成功后、结果返回时断网并触发重试。
+
+### 进阶挑战
+
+- [ ] 接入 MCP 时按协商到的协议版本实现取消：Streamable HTTP 断开响应流即取消，stdio 发 `notifications/cancelled`；并给所有请求加最大超时。
+- [ ] 取消信号与任务状态分离：协议层只负责「喊停」，状态层负责记账，两者用 `task_id` 关联。
+- [ ] 建立进程组清理的兜底巡检：进程退出后扫描是否还有子进程持有监听端口。
+- [ ] 若接入长任务框架，把取消的投递机制讲清楚（谁负责检查取消标志、多久检查一次、取消延迟如何观测）。
+- [ ] 把取消链路纳入可观测性：日志关联 `task_id`、`子任务 ID`、`进程组 ID`、request ID、业务幂等键与状态迁移。
+
+## 十、来源与边界
+
+### 一手权威来源（按「硬性程度」分层）
+
+**A. 规范硬性要求（`MUST` / `SHOULD` / `MAY` 措辞）**
+
+- [MCP 2026-07-28 取消规范（Cancellation）](https://modelcontextprotocol.org/specification/2026-07-28/basic/patterns/cancellation) —— 支撑「取消消息的字段与行为要求」「按传输层区分取消方式」「应始终强制最大超时」「无效取消通知应被忽略、保持 fire-and-forget 语义」四条结论。
+- [MCP 2026-07-28 Streamable HTTP 传输规范](https://modelcontextprotocol.org/specification/2026-07-28/basic/transports/streamable-http) —— 支撑「关闭 SSE 响应流 MUST 被服务端视为该请求的取消，且 MUST NOT 再发任何消息」。
+- [MCP 2026-07-28 规范变更（Changelog）](https://modelcontextprotocol.org/specification/2026-07-28/changelog) —— 支撑「取消协议级会话」「移除 SSE 流可恢复性与消息重放，断流后须用新 request ID 重新发起」两条时效结论。
+- [MCP Tasks 扩展官方说明](https://modelcontextprotocol.io/extensions/tasks/overview) —— 支撑「取消是协作式的，服务器确认意图但没有义务停止工作」「`cancelled` 状态不保证被遵守」「`tasks/cancel` 幂等确认」三条结论。
+
+**B. 官方 SDK / 厂商文档（具体行为与字段名）**
+
+- [Go `os/exec` 官方文档](https://pkg.go.dev/os/exec) —— 支撑「`CommandContext` 的默认 `Cancel` 调用 `Process.Kill`、并把 `WaitDelay` 留空、调用方可改写取消行为」「`ErrWaitDelay` 与管道回收语义」三条结论。
+- [Anthropic TypeScript SDK 帮助文档](https://github.com/anthropics/anthropic-sdk-typescript/blob/main/helpers.md) —— 支撑「`BetaToolRunner` 通过 `AbortSignal` 取消，信号同时传给 API 调用与工具 `run` 方法」「已经启动的工具会一直跑完，即使回复被截断」。
+- [Claude Agent SDK 参考（Python）](https://code.claude.com/docs/en/agent-sdk/python) —— 支撑「`interrupt()` 不清空消息缓冲，需先 drain 已产生的消息」「被中断轮次的 `terminal_reason` 为 `aborted_streaming` / `aborted_tools`」。
+- [OpenAI Agents SDK 运行智能体](https://openai.github.io/openai-agents-js/guides/running-agents/) —— 支撑「`signal: AbortSignal` 用于取消」「`maxTurns` 默认 10 的安全上限语义」。
+- [Azure OpenAI Responses API 指南](https://learn.microsoft.com/en-us/Azure/ai-foundry/openai/how-to/responses) —— 支撑「后台任务用 `POST /v1/responses/{id}/cancel` 取消，且重复取消是幂等的」。
+- [Temporal 取消与终止百科](https://docs.temporal.io/encyclopedia/workflow/cancellation-and-termination) 与 [Activity 执行](https://docs.temporal.io/activity-execution#cancellation) —— 支撑「取消是协作式的、工作流代码能收到并执行清理」「终止是强制的、代码完全看不到、不跑任何清理」「不 Heartbeat 的 Activity 收不到取消」「Heartbeat 节流可能延迟取消送达」四条结论。
+
+**C. 工程共识 / 架构最佳实践**
+
+- [Go 官方取消指南](https://go.dev/doc/database/cancel-operations) —— 支撑「`context.Context` 逐层传递取消、派生 context 自动取消」这一 Go 侧实现原则。
+- [Go `syscall` 包 Setpgid 说明](https://go.dev/src/syscall/exec_libc.go) 与 POSIX `setpgid(2)` 手册 —— 支撑「进程组由 `setpgid` 建立、负 PID 可向整个进程组发信号」这一进程组管理基础。
+
+**D. 本库归纳（不属于任何规范强制条款）**
+
+本文的「四个环节」划分（信号传播 / 执行停止 / 状态收尾 / 新消息语义）、`unknown_result` 作为独立占位状态、「先 TERM 后 KILL + WaitDelay」的进程收尾套路、以及「全局 `isStop` 不可用」的论证，都是**本库归纳**的工程框架。规范与厂商文档只规定了消息、字段与行为，**没有规定你的会话记录该有哪些状态、进程该怎么收**——这部分必须自己设计。
+
+**边界说明**：MCP、Temporal、OpenAI、Anthropic、Go 标准库的具体字段名与行为是**规范/厂商文档硬性规定**，引用时请以对应版本的官方文档为准；C 类来源属最佳实践而非强制条款，可按团队实际裁剪。原文的四环节结论在 2026-07-28 规范之后**没有被推翻**，只是补充了「无状态化」和「断流不可续传」两项新约束。
+
+---
+
 ## 五、总结（一句话带走）
+
+## 十一、总结（一句话带走）
 
 > **前端停流只是信号；执行、资源和状态都收尾，任务才算停。**
