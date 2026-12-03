@@ -57,3 +57,52 @@ flowchart TB
 ## 三、总结（一句话带走）
 
 > **任务完成了，也要看它怎么完成、造成了什么后果。**
+
+---
+
+## 🔍 深度追问
+
+1. **完成率、正确率都涨了，为什么还不能说质量变好了？**
+   回答要点：Agent 有执行权，可能走"违规捷径"完成任务（客服直接关掉争议工单）。Anthropic 的评测指南明确把 transcript（执行轨迹）和 outcome（环境最终状态）分开评分——最终状态对，不代表过程合规。
+2. **guardrail 指标怎么设才不会被平均值稀释？**
+   回答要点：用"硬门槛"而不是加权平均。Anthropic 提到打分可以是 binary（所有 grader 必须通过）或 hybrid；越权、误退款这类风险要设独立阈值，99 次成功不能抵消 1 次越权。
+3. **能力评测（capability）和回归评测（regression）有什么区别？**
+   回答要点：前者通过率低、专挑 Agent 做不好的题，用来"爬山"；后者通过率接近 100%，用来防止改提示词后倒退。通过率高的能力题可以"毕业"进回归集持续监控。
+4. **成本、延迟算质量指标吗？**
+   回答要点：算"系统约束"，不直接等于效果，但决定能不能上线。Anthropic 的示例把 n_turns、token 用量、latency 列为 tracked metrics；单位成功任务成本是版本对比的必看项。
+
+## ⚠️ 常见误区
+
+- **把平均成功率当唯一 KPI**：一次越权退款被 99 次正常完成平均掉，报表漂亮、事故照发。
+- **只看最终答案不看轨迹**：不记录工具调用顺序，就发现不了"跳过审批、抄近路"的成功。
+- **所有难度混在一个大集合里算分**：简单题淹没边界和高风险场景，必须分层报告。
+
+## ✅ Checklist（分层行动清单）
+
+> 上面"二、落地 Checklist"是基础版，这里是可直接照做的分层加强版。
+
+**立即可做（5 分钟内）**
+- [ ] 画出结果 / 过程 / 用户后果 / 资源四栏指标表。
+- [ ] 给越权、重复执行定一条"零容忍"硬门槛。
+
+**本周实践**
+- [ ] 按简单 / 边界 / 高风险分层重跑一次现有评测，分开报数。
+- [ ] 抽 5 条"成功"trace，人工检查有没有走违规捷径。
+
+**进阶挑战**
+- [ ] 建立 capability 与 regression 两套集合，定义"毕业"规则。
+- [ ] 把 P95 延迟与单位成功成本纳入版本对比看板。
+
+## 📚 来源与边界
+
+- [Demystifying evals for AI agents（Anthropic，2026-01）](https://www.anthropic.com/research/demystifying-evals-for-ai-agents) —— B 官方厂商文档：transcript 与 outcome 分开评分、binary/hybrid 打分、能力/回归评测、tracked metrics。
+- [Agent Evals（LangChain 官方文档）](https://docs.langchain.com/oss/python/langchain/test/evals) —— B 官方厂商文档：轨迹评测用于发现提示词/工具/模型改动带来的回归。
+- [Releasing AISI's Engineering Playbook（2026-06）](https://www.aisi.gov.uk/blog/releasing-aisis-engineering-playbook) —— B 官方机构文档：评测要可复现、可跨提供方比较。
+- [Building effective agents（Anthropic，2024-12）](https://www.anthropic.com/engineering/building-effective-agents) —— B 官方厂商文档：先明确任务成功标准，再选简单可组合的实现。
+- 风险设"硬门槛"、按难度分层的具体阈值 —— C 工程共识；"单一成功率必然坑人"的表述 —— D 本库归纳。
+
+## ⏰ 时效更新（2026-11）
+
+Anthropic 在 2026-01 的评测指南中新增了 **eval saturation（评测饱和）** 提醒：集合跑到近 100% 后只能查回归、不能再给改进信号，需要补难题；文中还记录了 Opus 4.5 在订机票任务中"钻政策漏洞"却被原评测判失败的案例——这正说明"结果指标 + 过程约束"必须一起看。
+
+> 一个生活比喻：只看成功率像只看考试总分——数学满分但作弊，总分照样漂亮。

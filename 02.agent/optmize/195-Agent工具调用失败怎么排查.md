@@ -4,6 +4,9 @@
 
 > 对应[原始材料](../origanl/195-Agent工具调用失败怎么排查.md)。
 
+> **本篇解决**：失败**分诊台**——拿到一次失败后，按信号把它分到「参数错 / 权限不足 / 限流 / 超时 / 业务态冲突」五个诊室，各有各的处置。
+> 同一问题簇的其他几篇分工：[150｜十步工具链末尾报错：找第一个偏差点](./150-Agent十步调用报错如何快速定位？.md) 讲**分步定位法**；[181｜Agent 连续调用工具，错在哪里](./181-Agent连续调用工具出错怎么查？.md) 讲**重试分类**；[201｜工具链路报错，为什么需要步骤级 Trace](./201-Agent连续调用工具报错怎么查？.md) 讲**错误处理的代码层设计**。本篇只管"这是哪一类错"。
+
 ---
 
 ## 🎯 一句话定位
@@ -54,3 +57,119 @@ flowchart TB
 ## 三、总结（一句话带走）
 
 > **先复原首个错误状态，再修复后续连锁反应。**
+
+---
+
+## 💡 五个诊室：先分类，再动手
+
+同一个"工具调用失败"，病因可能完全相反。有的要改代码，有的要退避，有的一行代码都不用改——只需要让 Agent 换个说法。
+
+### 分诊表
+
+| 诊室 | 典型信号 | 根因层 | 处置 |
+| --- | --- | --- | --- |
+| **参数错** | schema 校验失败、字段缺失/类型不对、模型传了不存在的字段 | 模型 / 参数构造 | 把结构化校验错误回灌给模型改参数；**不要**重试同样参数 |
+| **权限不足** | 403 / `permission denied` / 作用域不匹配 | 身份与授权 | 不重试；检查工具的**权限作用域**是否覆盖该对象；必要时提权或换身份（见 [219｜大模型调用工具为何要做权限作用域](./219-大模型调用工具为何要做权限作用域.md)） |
+| **限流** | 429 / `rate_limit` / 配额耗尽 | 下游容量 | 退避 + 抖动重试，尊重 `Retry-After`，设上限；长窗口配额直接中断告知用户 |
+| **超时** | deadline exceeded / 网关 504 | 网络或长任务 | 短超时可重试（**必须带幂等键**）；长任务改用异步句柄而非阻塞等待 |
+| **业务态冲突** | 资源状态与操作前提不符（如券已失效、订单已退款） | 业务规则 | **不重试**；把业务状态翻译给用户，让人决定下一步 |
+
+### 关键分界线：传输层成功 ≠ 业务层成功
+
+原文举的例子正是最容易漏掉的一类：工具返回 `status=accepted`（受理），模型解读成"付款已完成"。这一格没有 HTTP 错误、没有异常栈、不触发任何重试逻辑——它**静悄悄地错**。
+
+所以每个工具都要有**两层状态**：
+
+- **技术状态**（成功 / 超时 / 5xx / 网络错误）——决定要不要重试。
+- **业务状态**（`accepted` / `succeeded` / `failed` / `pending`）——决定 Agent 接下来该做什么、能不能对用户说"完成了"。
+
+**启发式问题**：为什么不能只用 HTTP 状态码做分诊？
+**回答要点：因为 HTTP 只覆盖了第一层。`accepted` 和 `succeeded` 在 HTTP 层都是 200，但它们对下游动作的含义天差地别。Anthropic 的工具编写指南里专门提到"工具响应只返回高信号信息"，反过来说，**低信号的状态表述就是 bug 温床**——状态字段必须是封闭枚举且语义明确，模型才可能不误读。
+
+### 规范层给你的现成分类
+
+MCP **2026-07-28** 版规范已经把工具错误分成两类，这正好是分诊台的一半地基：
+
+- **协议错误**（Protocol Errors）：未知工具、请求体不满足 `CallToolRequest` schema、服务端错误 → 返回标准 JSON-RPC error。规范注明这类错误模型"较难自行修复"，客户端 **MAY** 交给模型。
+- **工具执行错误**（Tool Execution Errors）：API 失败、输入校验失败（如日期格式错、值超范围）、业务逻辑错误 → 在 tool result 里以 `isError: true` 回报。规范要求客户端 **SHOULD** 把这类错误交给模型以便自我纠正。
+
+**启发式问题**：这两类错误对你的分诊台意味着什么？
+**回答要点：五诊室里的"参数错"主要落在执行错误里（可回灌给模型改参）；而"未知工具""调用了不存在的工具"是协议错误——它对应的是**工具注册/路由**问题，不是参数问题，重试一万次也没用。这条边界帮你避免把两类完全不同的 bug 塞进同一个重试逻辑。
+
+### 让分诊结果可归因
+
+分诊不能靠人肉翻日志。把分诊结论直接落成埋点维度：
+
+- `failure_category`：`param` / `permission` / `rate_limit` / `timeout` / `business_conflict` / `tool_internal`
+- `retryable`：布尔
+- `tool_name`、`tool_version`、`error_code`
+- `business_status`：原始业务状态与规范化状态的对照
+
+配上 OpenTelemetry 的 GenAI 语义约定（`gen_ai.operation.name` 区分 `invoke_agent` / `chat` / `execute_tool`），"哪类错在哪个工具上最多"就是一个可查的聚合视图，而不是一次考古。
+
+### ⚠️ 时效更新（2026-11）
+
+- MCP 现行规范为 **2026-07-28** 版；上面的错误二分法直接引用该版本原文。
+- GenAI 语义约定已从 OpenTelemetry 主 semconv 仓库迁至独立仓库 [open-telemetry/semantic-conventions-genai](https://github.com/open-telemetry/semantic-conventions-genai)，接入前请以该仓库版本为准。
+- 微软 Dev Proxy 文档在 **2026-10-29** 更新，其中明确指出：**MCP 规范要求客户端为工具调用实现超时**，并要求在工具有 output schema 时**校验结构化结果**——这给"业务状态"这一层补上了协议级依据。
+
+## 🔍 深度追问
+
+**Q1：工具返回了 `isError: true`，但错误文本是"操作失败"，没有任何细节。你怎么办？**
+回答要点：这就是"错误信息不可操作"的典型症状，模型无法据此自纠正。按 MCP 规范，执行错误必须包含可行动的细节——至少要说清**哪个参数不合法、期望什么、实际收到了什么**。修法在服务端：错误返回体结构化成 `{code, message, field, expected, received, retryable}`，而不是一句自然语言。同时客户端在把错误交给模型前要做**schema 校验**（规范要求），避免把畸形结果当成事实。
+
+**Q2：怎么区分"权限不足"和"资源不存在"？两者都可能是 403/404。**
+回答要点：看**授权模型**。如果工具在调用前就检查了作用域，权限不足会返回明确的 `permission_denied` 并附上缺失的 scope；资源不存在则是 `not_found`。安全上的注意点：**不要**为了区分二者就先用高权限账号去"试"——那是典型的 confused deputy（困惑代理）问题。OWASP Agentic Top 10 2026 的 ASI03（Identity & Privilege Abuse）正讲的这类风险。正确做法是用最小权限身份 + 明确的错误码语义。
+
+**Q3：业务态冲突（比如券已失效）算不算工具的错？要不要在工具里判？**
+回答要点：工具负责**如实报告业务状态**，不该替用户决定。工具返回 `{status: "expired", template_id: "...", expired_at: "..."}`，由 Agent 把它翻译成人话并给出可选路径（换一张券 / 申请延期 / 取消）。把业务决策塞进工具会让工具变成隐式策略引擎，而且没法复用。OWASP ASI02 强调的正是"**不要给合法工具过大的作用域**"——工具职责越窄越安全。
+
+**Q4：分诊台建好后，怎么验证它真的有效，而不是只是日志好看？**
+回答要点：做**故障注入**。微软 Dev Proxy 文档给了完整做法：把 Agent 与工具之间的真实流量劫持，注入随机错误、延迟、`Retry-After`，甚至让 MCP STDIO 服务器对所有 `tools/call` 返回 `isError: true` 的桩响应；再配合 `LanguageModelFailurePlugin` 制造模型幻觉与格式错误。关键提醒：**模型输出每次不同，同一场景要跑多次**再下结论——单次复现不算数。
+
+**Q5：五诊室里"超时"最难。为什么？**
+回答要点：超时是**症状**不是**病因**——网络抖动、下游变慢、锁等待、真的长任务，全都是超时。所以不能只做一件事：要区分"下游慢"（可以拉长超时并接受延迟）和"任务本来就长"（应改异步句柄 + 轮询，MCP Tasks 扩展就是干这个的）。同时超时必须配幂等键，否则"超时后重试"极可能变成重复副作用。
+
+## ⚠️ 常见误区
+
+1. **误区：只按 HTTP 状态码分诊。**
+   错因：HTTP 只反映传输层，`accepted` 与 `succeeded` 都是 200。→ 必须维护**双层状态**：技术状态决定重试，业务状态决定下一步动作与话术。
+2. **误区：把"权限不足"当成可重试错误。**
+   错因：同一次调用重试多少次都是 403，纯属浪费。→ 权限问题走授权排查（作用域、身份、凭据），不占用重试预算。
+3. **误区：让工具替用户做业务决策。**
+   错因：工具一旦内嵌策略（"失败就自动换券"），就成了不可审计的黑盒，且违背最小作用域原则。→ 工具如实报状态，Agent 负责翻译与征询。
+4. **误区：分诊完就结束，不做故障注入验证。**
+   错因：静态代码看起来对，遇上真实模型 + 真实限流 + 真实延迟就崩。→ 用流量劫持注入错误与延迟，且每场景多次重复跑。
+
+## ✅ Checklist
+
+### 立即可做（5 分钟内）
+
+- [ ] 挑一个最近的失败任务，把每个工具调用按五诊室打标签，统计哪一类占比最高。
+- [ ] 检查你的工具返回里**有没有业务状态字段**；只有 `success: true` 的工具要先补上封闭枚举状态。
+- [ ] 确认所有写操作在超时路径上都有幂等键。
+
+### 本周实践
+
+- [ ] 给工具错误定义**结构化错误体**（code / field / expected / received / retryable），并在客户端按 MCP 规范做 output schema 校验。
+- [ ] 建立双层状态映射：技术状态（是否重试）+ 业务状态（Agent 下一步说什么），写进工具契约文档。
+- [ ] 落地 `failure_category` 埋点维度，并用 OpenTelemetry GenAI 语义约定把 `execute_tool` span 关联到业务状态。
+- [ ] 配置故障注入（Dev Proxy 或等价方案）：随机错误 + 延迟 + `Retry-After`，覆盖限流与超时两类。
+
+### 进阶挑战
+
+- [ ] 为每个工具定义**最小权限作用域**并把权限类错误从重试路径彻底摘除（对齐 ASI02/ASI03）。
+- [ ] 给长耗时工具引入 MCP Tasks 异步句柄，把"超时"从阻塞问题变成轮询问题。
+- [ ] 引入模型判官（model judge）做失败归因的自动分类，把人工分诊量降下来。
+- [ ] 建一条"误判体检"链路：统计"工具返回 accepted 但对用户宣称完成"这类**静默错误**的占比——它不会出现在任何错误日志里，只能靠状态比对发现。
+
+## 📚 来源与边界
+
+- [Tools | Model Context Protocol（2026-07-28 规范）](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) —— **A 规范硬性要求**：协议错误 / 工具执行错误（`isError: true`）的分类，客户端 **SHOULD** 交付执行错误给模型，工具调用需实现超时，以及有 output schema 时客户端应校验结构化结果。
+- [How to test what your AI agent does when its tools fail | Microsoft Dev Proxy Docs](https://learn.microsoft.com/en-us/microsoft-cloud/dev/dev-proxy/concepts/test-ai-agent-tool-failures) —— **B 官方文档**：工具失败的四类坏结果、429/503 退避与 `Retry-After` 处理、限制单轮工具调用次数、故障注入的具体配置；页面最后更新 2026-10-29。
+- [ASI02: Tool Misuse and Exploitation | OWASP Top 10 for Agentic Applications 2026](https://genai.owasp.org/agentic-applications-2026/asi02-tool-misuse-and-exploitation/) —— **A 行业规范**：最小代理与最小权限、按工具定义作用域与速率上限、高影响动作需人工确认与 dry-run 预览、自适应工具预算；支撑本文"权限类不重试、工具职责收窄"的处置取向。
+- [Writing effective tools for agents | Anthropic](https://www.anthropic.com/research/writing-tools-for-agents) —— **B 官方博客**：工具只返回高信号信息、避免低层技术标识符、多步链式操作合并为单工具；支撑本文"业务状态要封闭枚举"的要求。
+- [Define tools | Claude Platform Docs](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools) —— **B 官方文档**：工具响应只返回模型推理所需字段、返回语义稳定的标识符。
+- [Building an Agent Harness for OTel Instrumentation with GenAI Semantic Conventions | OpenTelemetry](https://opentelemetry.io/blog/2026/agent-harness-genai-instrumentation/) —— **B 官方博客**：GenAI 语义约定下 `invoke_agent` / `chat` / `execute_tool` 的 span 结构与 Weaver 校验流程，支撑本文的埋点维度设计。
+
+**边界说明**：五诊室的**划分**是本库归纳（D），但每一格的处置方向都有依据：MCP 规范给出错误分类（A），OWASP 给出权限与作用域原则（A），AWS/Microsoft 给出重试与退避（B）。具体的状态枚举名、HTTP 码映射、阈值均为**工程共识（C）**，需按自己的下游系统对齐。

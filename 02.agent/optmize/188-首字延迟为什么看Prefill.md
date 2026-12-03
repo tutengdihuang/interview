@@ -4,6 +4,8 @@
 
 > 对应[原始材料](../origanl/188-首字延迟为什么看Prefill.md)。
 
+> **本系列分工**：本篇专讲「为什么瓶颈常在 Prefill」——长输入、前缀缓存命中与否、预填充的算力特征。[176｜首字延迟与推理性能解析](./176-首字延迟与推理性能解析.md) 讲 TTFT 全景分解与 ITL；[192｜首字延迟的底层逻辑](./192-首字延迟的底层逻辑.md) 讲自回归串行依赖及投机解码等底层缓解。三篇互链，回答角度不同。
+
 ---
 
 ## 🎯 一句话定位
@@ -54,3 +56,46 @@ KV Cache 能减少后续 token 的重复计算，但增加显存占用；资源�
 ## 三、总结（一句话带走）
 
 > **Prefill 值得看，但要先证实它占了多少时间。**
+
+---
+
+## 四、关键概念速查表
+
+| 概念 | 大白话解释 | 生活比喻 | 一句话记忆 |
+| --- | --- | --- | --- |
+| Prefill | 一次性把整段输入读进去算好 | 厨师先把所有食材备料下锅 | 输入越长，备料越久 |
+| 前缀缓存 | 复用上次算好的相同开头 | 同一道菜的备料直接复用 | 只省备料，不省出菜 |
+| KV Cache | 存历史键值，后续免重算 | 备料台账 | 省算力但占地方（显存） |
+
+**一个例子**：长文档问答首字 6 秒，输入 32K token、缓存未命中，Prefill 是主瓶颈；改问同一文档时缓存命中，TTFT 明显下降——因为重复的 Prefill 被跳过了。
+
+## 五、深度追问
+
+1. **为什么长输入特别拖 Prefill？** Prefill 要处理整段输入序列并构建 KV Cache，计算量随输入长度增长；输入越长通常越慢。
+2. **前缀缓存会降低哪部分延迟？** 只减少含共享前缀请求的 Prefill（跳过已缓存前缀的计算），不减少 Decode 阶段逐 token 的生成时间。vLLM 文档明确说明这一点。
+3. **缓存命中率怎么观测？** vLLM 暴露 `vllm:prefix_cache_queries_total` / `vllm:prefix_cache_hits_total`，以及 `kv_cache_usage_perc`；命中低时要查前缀是否真的稳定一致。
+4. **开了自动前缀缓存就一定更快吗？** 不。长文档重复查询、多轮对话这类共享前缀的场景受益明显；每次前缀都不同则收益有限，还占用 KV 显存。
+
+## 六、常见误区
+
+- ❌「Prefill 是唯一瓶颈」：高峰期排队可能是大头，先分段计时。
+- ❌「前缀缓存降低所有延迟」：它只省 Prefill，不省 Decode。
+- ❌「缓存命中率越高越好，无需管显存」：KV Cache 占显存，资源紧张会影响调度。
+
+## 七、落地 Checklist（三层）
+
+**立即可做（5 分钟内）**
+- [ ] 确认服务端是否开启自动前缀缓存（vLLM 为 `enable_prefix_caching=True`）。
+**本周实践**
+- [ ] 统计长输入请求在不同缓存命中状态下的 TTFT 差异。
+**进阶挑战**
+- [ ] 平衡 KV 显存占用与命中率，给出长文档场景的容量建议。
+
+## 八、来源与边界
+
+- [vLLM Automatic Prefix Caching](https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/) —— B 厂商文档，复用共享前缀 KV、只减少 Prefill、适用长文档重复查询与多轮对话。
+- [vLLM Metrics 文档](https://docs.vllm.ai/en/latest/design/metrics/) —— A 官方文档，prefix_cache 命中指标与 kv_cache_usage_perc 的定义。
+- [vLLM Optimization 文档](https://docs.vllm.ai/en/latest/configuration/optimization/) —— B 厂商文档，chunked prefill 与调度参数对 Prefill/ITL 的影响。
+- 「输入越长 Prefill 越慢」为 C 工程共识；「哪些场景受益」依据 B 厂商文档，D 本库归纳的排障顺序需实测校准。
+
+> ⚠️ **时效更新（2026-11）**：截至 2026-10 的 vLLM 前缀缓存文档新增了 `--prefix-match-unit`、`--enable-mamba-shared-prefix-checkpoint` 等面向 Mamba 架构的参数。传统 Transformer 场景结论不变；如用混合架构请查最新版。

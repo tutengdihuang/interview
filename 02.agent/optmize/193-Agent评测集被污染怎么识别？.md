@@ -54,3 +54,50 @@ flowchart TB
 ## 三、总结（一句话带走）
 
 > **评测分数要连同样本血缘和答案时效一起看。**
+
+---
+
+## 🔍 深度追问
+
+1. **"公开题分高、改写后骤降"为什么是污染信号？**
+   回答要点：NeurIPS 2024 的 ConStat 方法正是基于这个洞察——污染带来的性能不泛化到改写样本、同分布合成样本或同任务的其它基准；通过对比主基准与参考基准的表现差异来量化污染。
+2. **怎么把"记忆答案"和"真会做题"分开？**
+   回答要点：设置时间留出集（用训练/构建截止后产生的题），配合轻微改写与同分布新样本；模型能复述标准答案却讲不清执行路径时，优先怀疑泄漏。
+3. **线上失败案例能直接回灌评测集吗？**
+   回答要点：要脱敏、人工核实，且不能马上拿去调同一留出集的参数——否则留出集被"反向污染"。原文强调的版本分层与隔离权限就是干这个的。
+4. **标准答案过时算不算污染？**
+   回答要点：本库把它归为"答案时效性污染"：制度版本变更后旧答案不再正确。它与训练泄漏不同，但同样让高分失去解释力，需按业务版本核对。
+
+## ⚠️ 常见误区
+
+- **凭分数猜污染**：分数高不等于泄漏，也可能是题太简单；要看样本血缘与使用记录。
+- **只用一套固定题反复调参**：留出集被间接记住，离线分数越来越好看、线上越来越差。
+- **把"旧答案正确"当"当前正确"**：制度、价格、权限变更后，历史标准答案可能已经错误。
+
+## ✅ Checklist（分层行动清单）
+
+> 上文"二、落地 Checklist"是基础版，下面给可立即照做的分层版。
+
+**立即可做（5 分钟内）**
+- [ ] 抽查 10 条高分样本，看是否出现在 Few-shot / 知识库 / 调参记录里。
+- [ ] 对 3 条答案标注业务版本与创建日期。
+
+**本周实践**
+- [ ] 建一份时间留出集，禁止用于任何调参。
+- [ ] 对同一批题做轻微改写，对比通过率跌幅。
+
+**进阶挑战**
+- [ ] 引入参考基准做差分检测（借鉴 ConStat 思路），量化污染程度。
+- [ ] 建立样本血缘台账：来源、创建时间、使用范围、禁用列表。
+
+## 📚 来源与边界
+
+- [ConStat: Performance-Based Contamination Detection（NeurIPS 2024）](https://papers.nips.cc/paper_files/paper/2024/file/a7f89793b9e6f8c6568dbbb6ff727b9b-Paper-Conference.pdf) —— C 学术论文/工程共识：污染的性能不泛化到改写样本，用主基准 vs 参考基准差分检测。
+- [A Comprehensive Survey of Contamination Detection Methods in LLMs（arXiv 2024）](https://arxiv.org/pdf/2404.00699) —— C 学术综述：基于 embedding 相似度 + LLM 判定的检测思路。
+- [Demystifying evals for AI agents（Anthropic，2026-01）](https://www.anthropic.com/research/demystifying-evals-for-ai-agents) —— B 官方厂商文档：任务/试验/grader/轨迹的定义，多试验取稳定结果。
+- [International evaluation best practice（UK AISI）](https://www.aisi.gov.uk/blog/international-evaluation-best-practice-and-open-questions-in-ai-measurement) —— B 官方机构：把 contamination 列为评测开放问题。
+- "答案时效性污染"术语 —— D 本库归纳。
+
+## ⏰ 时效更新（2026-11）
+
+2024–2025 年学界陆续提出多种污染检测法：ConStat（NeurIPS 2024，差分性能检测）、DyePack（arXiv 2025，用"染色"后门标记被训练过的测试集）、PaCoST（arXiv 2024，配对置信度显著性检验）。这说明"改写 + 留出集 + 血缘追踪"已从经验做法走向可量化方法。原文"凭分数猜不如查血缘"的结论仍然成立。
