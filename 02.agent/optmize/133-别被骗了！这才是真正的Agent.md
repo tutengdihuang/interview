@@ -50,10 +50,56 @@ flowchart TB
 
 ## 二、落地 Checklist
 
+### 立即可做（5 分钟内）
+
 - [ ] 展示一次根据新信息改变后续步骤的 trace。
 - [ ] 标出哪些步骤由模型决定，哪些由程序固定。
+
+### 本周实践
+
 - [ ] 用外部系统结果验证完成，记录权限和停止条件。
+- [ ] 拿一条真实任务，对照 [246-Agent和Workflow到底有啥区别](./246-Agent和Workflow到底有啥区别.md) 标注控制流归属。
+
+### 进阶挑战
+
+- [ ] 对照 [134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md)，逐项核对目标 / 工具 / 记忆 / 反馈是否齐备。
+- [ ] 对「自主」宣称做一次红队测试：注入干扰信息看它是否改变计划。
 
 ## 三、总结（一句话带走）
 
 > **看真实控制流和结果证据，才能判断系统具备哪些 Agent 能力。**
+
+## 🔍 深度追问
+
+**Q1：Anthropic 官方怎么区分 Workflow 和 Agent？**
+回答要点：Workflows 是「LLM 和工具通过预定义代码路径编排」，Agents 是「LLM 动态指挥自己的流程和工具使用，掌控任务如何完成」。一句记忆：**路径是写死的还是模型现选的**。原文的三问（目标 / 动态决策 / 执行验证）与这一定义一致。
+
+**Q2：一个只调用一次工具的系统算不算 Agent？**
+回答要点：行业术语不统一，不宜绝对排除。Anthropic 2025-09 给过一个简化说法「LLMs autonomously using tools in a loop」；但工程上更该问：这次调用是否由模型根据观察决定、有没有反馈与完成验证。别为名词吵架，比动态决策的收益 / 成本 / 风险更实在。
+
+**Q3：怎么防止「假自主」——看起来智能其实全是脚本？**
+回答要点：要 trace 证据。给一条没预设的新线索，看它是否改变后续步骤；检查模型输出与实际工具参数是否对应；核对停止条件与权限。生活比喻：真司机遇堵会改道，录音播报只会重复「前方畅通」。
+
+**Q4：模型说「已完成」能信吗？**
+回答要点：不能。必须以外部系统为准（数据库写入、API 返回、文件 diff）。Anthropic 2026-04 的 trustworthy agents 文章也强调人在控制、权限配置与结果透明——「自主」不等于「免审批」。
+
+## ⚠️ 常见误区
+
+1. **名字里带 Agent 就是 Agent**：先看控制流，再看宣传语。
+2. **用了大模型就算 Agent**：模型只是推理组件；固定 OCR → 校验 → 入库的流程仍是 Workflow。
+3. **把一次工具调用当充分证据**：决策是否动态、结果是否验证，才是分界线。
+
+## ⏰ 时效更新（2026-11）
+
+- Anthropic 2024-12《Building effective agents》原文顶部已加注：文中工具生态自 2024 年起变化很大，当前做法见 Managed Agents 文档——引用旧文要带这句提醒。
+- Anthropic 2025-09《Effective context engineering》给出「LLM 在循环中自主使用工具」的简化定义，可补进术语辨析。
+- Anthropic 2026-04-09《Trustworthy agents in practice》补充了 agent 定义与人在回路的产品实践。
+
+## 📚 来源与边界
+
+- [Building effective agents（Anthropic, 2024-12-19）](https://www.anthropic.com/engineering/building-effective-agents) —— B 官方厂商博客：Workflow / Agent 的架构区分原文与「工具生态已变」的更新注释。
+- [Effective context engineering for AI agents（Anthropic, 2025-09-29）](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) —— B 官方厂商博客：「循环中自主使用工具」的简化定义。
+- [Trustworthy agents in practice（Anthropic, 2026-04-09）](https://www.anthropic.com/news/trustworthy-agents) —— B 官方厂商博客：agent 定义、人在控制与权限配置。
+- [246-Agent和Workflow到底有啥区别](./246-Agent和Workflow到底有啥区别.md) —— D 本库互链：与本篇判定视角互补。
+- [134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md) —— D 本库互链：四大核心对照表。
+- 「术语无唯一边界」为 **C 工程共识**；三段式判据为 **D 本库归纳**。

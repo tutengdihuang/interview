@@ -50,10 +50,71 @@ flowchart TB
 
 ## 二、落地 Checklist
 
+### 立即可做（5 分钟内）
+
 - [ ] 建立固定流程基线，明确 Agent 预期解决的瓶颈。
 - [ ] 列出错误动作代价、可信工具和完成标准。
+
+### 本周实践
+
 - [ ] 比较完成率、人工时间、尾延迟、成本与错误操作。
+- [ ] 用与 [82-别滥用Agent！这四种场景坚决不能用](./82-别滥用Agent！这四种场景坚决不能用.md) 相同的维度给候选业务打分。
+
+### 进阶挑战
+
+- [ ] 对照 [246-Agent和Workflow到底有啥区别](./246-Agent和Workflow到底有啥区别.md) 与 [134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md)，复核打分结果是否误判控制流。
+- [ ] 对高风险维度设「一票否决」规则，跑一轮真实业务准入。
+
+### 准入评分表（与 82 篇共用同一套维度）
+
+每个维度 1–5 分，总分越高越适合有界 Agent；标注为 **D 本库归纳**，用于讨论而非硬性规范。
+
+| 维度 | 1 分（偏 Workflow） | 5 分（偏 Agent） |
+| --- | --- | --- |
+| 路径不确定性 | 步骤分支可全写死 | 需按新线索现选 |
+| 动态决策收益 | 几乎无增益 | 显著改善难例 |
+| 反馈可验证性 | 无目标无终止条件 | 外部结果可核验 |
+| 错误代价 | 不可逆高风险 | 可回滚低风险 |
+| 时延 / 成本敏感度 | 亚毫秒 / 强成本约束 | 容忍多轮开销 |
+
+用法：发票录入约 5/6 分（路径确定、低不确定），适合 Workflow；合作企业调研约 18/20 分，可试有界 Agent。高风险维度（错误代价）建议设一票否决。
 
 ## 三、总结（一句话带走）
 
 > **让任务特点和评测结果决定方案，而不是让“Agent”名称决定。**
+
+## 🔍 深度追问
+
+**Q1：准入评估第一步做什么？**
+回答要点：先建固定方案基线（脚本 / Workflow / 单次模型调用），明确 Agent 要解决的具体瓶颈，再谈动态循环。Anthropic 的建议是「do the simplest thing that works」。
+
+**Q2：路径不确定就一定适合 Agent 吗？**
+回答要点：不一定。原文已指出：没有可信工具或完成标准时，动态自主性难有可控收益。评分表里「反馈可验证性」低分就该踩刹车。
+
+**Q3：怎么量化「值得上」？**
+回答要点：同一评测集比较任务完成率、人工时间、尾延迟、成本、错误操作五项。只有动态决策带来的增益明显超过成本 / 风险，才上 Agent。
+
+**Q4：高风险动作怎么处理？**
+回答要点：路径再开放，关键写操作也要收回确定性服务或人工审批。OWASP 2026 ASI01–ASI03 覆盖目标劫持、工具误用、身份权限滥用，不能让模型输出直接成为授权。
+
+## ⚠️ 常见误区
+
+1. **看到「路径不确定」就上 Agent**：还要看反馈能否验证、错误代价是否可控。
+2. **跳过基线实验**：没有固定方案作对照，无法证明 Agent 的增益。
+3. **把评分表当数学公式**：分数是讨论工具，高风险维度要一票否决，不是简单加总。
+
+## ⏰ 时效更新（2026-11）
+
+- Anthropic 2024-12《Building effective agents》顶部更新注释提醒工具生态已变，选型结论仍以简单优先为准。
+- OWASP 2026 Agentic Top 10 为「错误代价」维度提供风险清单（ASI01–ASI10）。
+- Anthropic 2026-04《Trustworthy agents in practice》补充人在回路实践，支撑高风险维度的处理。
+
+## 📚 来源与边界
+
+- [Building effective agents（Anthropic, 2024-12-19）](https://www.anthropic.com/engineering/building-effective-agents) —— B 官方厂商博客：先简单方案、按场景选 Workflow / Agent。
+- [Effective context engineering for AI agents（Anthropic, 2025-09-29）](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) —— B 官方厂商博客：混合策略与「简单优先」。
+- [OWASP Top 10 for Agentic Applications 2026](https://genai.owasp.org/top-10-for-agentic-applications-2026/) —— A 规范：Agent 风险全景，支撑错误代价评分。
+- [Trustworthy agents in practice（Anthropic, 2026-04-09）](https://www.anthropic.com/news/trustworthy-agents) —— B 官方厂商博客：人在回路与权限配置。
+- [82-别滥用Agent！这四种场景坚决不能用](./82-别滥用Agent！这四种场景坚决不能用.md) —— D 本库互链：共用评分维度的反面清单。
+- [246-Agent和Workflow到底有啥区别](./246-Agent和Workflow到底有啥区别.md)、[134-别纠结框架！AI Agent四大核心](./134-别纠结框架！AI Agent四大核心.md) —— D 本库互链。
+- 五维评分表与「一票否决」为 **D 本库归纳**，非官方规范。
